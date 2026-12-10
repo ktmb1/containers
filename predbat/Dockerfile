@@ -56,7 +56,7 @@ RUN pip install --no-cache-dir \
     "pyjwt==2.15.1" \
     "numpy==2.5.5" \
     "prometheus-client==0.26.0" \
-    "protobuf==7.36.2"
+    "protobuf==7.37.0"
 
 # curl for the download, ca-certificates for TLS to GitHub; both are removed
 # again in the same layer so neither ships in the final image.
