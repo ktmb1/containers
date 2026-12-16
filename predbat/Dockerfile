@@ -55,7 +55,7 @@ RUN pip install --no-cache-dir \
     "ruamel.yaml==0.19.1" \
     "pyjwt==2.15.1" \
     "numpy==2.5.5" \
-    "prometheus-client==0.26.0" \
+    "prometheus-client==0.27.0" \
     "protobuf==7.37.0"
 
 # curl for the download, ca-certificates for TLS to GitHub; both are removed
