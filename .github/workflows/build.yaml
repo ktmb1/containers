@@ -82,7 +82,7 @@ jobs:
             # in it before anything is pushed. Keep it identical to the
             # Cluster.spec.imageName the cluster runs, or the published image
             # can fail to load there while the build stays green.
-            operand: "ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:4c7059a6c3e560e40347075e8a929c6a62aa3ca87daa0b7d53129f90212de6d5"
+            operand: "ghcr.io/cloudnative-pg/postgresql:19.0-standard-trixie@sha256:9955fe9f9b675c4c4ac3891b96ea58a69dc7e029211c9d6a6cd1b2b68deb57c9"
 
           - name: postgis-extension
             context: postgis-extension
@@ -100,7 +100,7 @@ jobs:
             # Same rule as timescaledb-extension: keep this identical to the
             # Cluster.spec.imageName the cluster runs. The bundled libraries are
             # resolved against this operand's linker.
-            operand: "ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:4c7059a6c3e560e40347075e8a929c6a62aa3ca87daa0b7d53129f90212de6d5"
+            operand: "ghcr.io/cloudnative-pg/postgresql:19.0-standard-trixie@sha256:9955fe9f9b675c4c4ac3891b96ea58a69dc7e029211c9d6a6cd1b2b68deb57c9"
 
           - name: chrony
             context: chrony
