@@ -13,7 +13,7 @@
 # accelerator.
 #
 # 3.13, not 3.14+: nemoguardrails 0.24.1 declares python <3.14.
-FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13-slim-trixie@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 # The full transitive lock, with hashes - see requirements.in for the direct
 # pins and why NeMo is held at 0.24.1.
