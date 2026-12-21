@@ -7,7 +7,7 @@
 #
 # The image is deliberately serve-only: it answers NTP for LAN devices and never
 # touches a clock. See the ENTRYPOINT note on -x.
-FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # The exact Debian package version, passed from the build matrix so Renovate's
 # `deb` datasource has a single place to bump. Pinning it means the published
