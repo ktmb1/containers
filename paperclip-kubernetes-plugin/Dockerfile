@@ -26,7 +26,7 @@
 # After changing the patch, raise "ktmb1.N" in it (package.json and manifest.ts):
 # the server takes over a changed manifest only when its version differs.
 # Debian, like the pods: the tests run the shell scripts the plugin sends there.
-FROM docker.io/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS build
+FROM docker.io/library/node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS build
 
 # Release 2026.1221.0
 ARG PAPERCLIP_COMMIT=f5ed6c430eaae358e0312eaaebfc5c9ea036c9d7
