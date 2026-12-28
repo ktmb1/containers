@@ -156,6 +156,13 @@ jobs:
             # in the Dockerfile; Renovate moves both, and verify.sh fails the
             # build if the two disagree.
             version: "10.6_p2"
+
+          - name: paperclip-kubernetes-plugin
+            context: paperclip-kubernetes-plugin
+            # Paperclip's release, and N of the "ktmb1.N" in plugin.patch. By
+            # hand, together with PAPERCLIP_COMMIT in the Dockerfile and the
+            # server in ktmb1/home-ops.
+            version: "2026.1221.0-1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -490,6 +497,12 @@ jobs:
       - name: Verify agent-sshd takes a connection
         if: ${{ matrix.name == 'agent-sshd' && steps.changed.outputs.build == 'true' }}
         run: ./agent-sshd/verify.sh ${{ matrix.name }}:ci ${{ matrix.version }}
+
+      # The plugin's tests run in its build. This mounts the finished image into
+      # a plain Node and lets the worker answer Paperclip's first request.
+      - name: Verify paperclip-kubernetes-plugin starts
+        if: ${{ matrix.name == 'paperclip-kubernetes-plugin' && steps.changed.outputs.build == 'true' }}
+        run: ./paperclip-kubernetes-plugin/verify.sh ${{ matrix.name }}:ci
 
       # The tag suffix differs by image: the extension is keyed to a Postgres
       # major (the .so is only loadable in that one), while chrony is keyed to
