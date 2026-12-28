@@ -14,7 +14,7 @@
 # underscore. Renovate moves both, and verify.sh fails if they differ. It cannot
 # know the new checksum, so its PR stays red until somebody has looked it up:
 # OpenSSH's release notes give it, and so does Alpine's openssh APKBUILD.
-FROM docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS build
+FROM docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS build
 
 ARG OPENSSH_VERSION=10.6_p2
 ARG OPENSSH_SHA256=9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b
