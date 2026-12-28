@@ -229,6 +229,23 @@
     },
     {
       customType: "regex",
+      description: "OpenSSH release agent-sshd is built from",
+      managerFilePatterns: ["/^\\.github/workflows/build\\.yaml$/", "/^agent-sshd/Dockerfile$/"],
+      // Alpine's package version, because OpenSSH's own tags (V_10_6_P2) do not
+      // say 10.6p2 and Renovate cannot rewrite one into the other. The build
+      // then fails on the old checksum, which is what keeps it from
+      // automerging: someone has to look the new one up.
+      matchStrings: [
+        "name: agent-sshd(?:.|\\n)*?version:\\s*\"(?<currentValue>[^\"]+)\"",
+        "ARG OPENSSH_VERSION=(?<currentValue>\\S+)",
+      ],
+      depNameTemplate: "alpine_edge/openssh",
+      datasourceTemplate: "repology",
+      versioningTemplate: "loose",
+      extractVersionTemplate: "^(?<version>.+?)(?:-r\\d+)?$",
+    },
+    {
+      customType: "regex",
       description: "Predbat release tag in the build matrix",
       managerFilePatterns: ["/^\\.github/workflows/build\\.yaml$/"],
       // Anchored on the predbat matrix entry's own `version:` so it cannot

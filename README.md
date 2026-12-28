@@ -19,6 +19,7 @@ Two kinds of build live here:
 | `woolworths-mcp`        | `amasolov/woolworths-mcp` (release) | Woolworths MCP server over HTTP, for the MCP gateway  |
 | `nemo-guardrails`       | this repo (`Dockerfile`), PyPI lock | Proxy that masks personal data before an LLM call     |
 | `rutracker-cf-proxy`    | `rofl3228/rutracker-cf-proxy` image | RuTracker proxy for Prowlarr, search query capped     |
+| `agent-sshd`            | OpenSSH source                      | SSH server to mount into Paperclip's agent pods       |
 | `aiolists`              | `amasolov/AIOLists` (`deploy`)      | AIOLists Stremio addon, from our fork                 |
 | `stremio-web`           | `Stremio/stremio-web` (release tag) | Stremio web UI                                        |
 
@@ -179,6 +180,22 @@ does not exist inside a `FROM scratch` image. Preserving those symlinks yields a
 file `ls` shows and `cat` cannot read, and Postgres reports only
 `extension "postgis" is not available`. The build now fails on any dangling
 symlink instead.
+
+
+## agent-sshd
+
+An SSH server and nothing else, 3 MB, statically linked. Paperclip (in
+`ktmb1/home-ops`) gives each agent a pod of its own and reaches it over SSH. The
+pod runs Paperclip's own image, which has every program an agent needs except a
+server, and mounts this image at `/opt/sshd` as an image volume. That way the
+agents' programs always match the server's, and nobody else's software is
+published again from here.
+
+The path is compiled in, so it works at `/opt/sshd` only. There is no OpenSSL
+in it: it takes ed25519 keys and nothing older.
+
+A new OpenSSH release needs a hand: Renovate opens the PR but cannot fill in the
+checksum, so the build stays red until `OPENSSH_SHA256` is right.
 
 
 ## chrony
