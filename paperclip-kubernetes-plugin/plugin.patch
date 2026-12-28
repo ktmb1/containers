@@ -1,12 +1,12 @@
 diff --git a/packages/plugins/sandbox-providers/kubernetes/package.json b/packages/plugins/sandbox-providers/kubernetes/package.json
-index 649e67a..9563445 100644
+index 649e67a..e68c2ba 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/package.json
 +++ b/packages/plugins/sandbox-providers/kubernetes/package.json
 @@ -1,6 +1,6 @@
  {
    "name": "@paperclipai/plugin-kubernetes",
 -  "version": "0.1.0-alpha.1",
-+  "version": "0.1.0-alpha.1.ktmb1.2",
++  "version": "0.1.0-alpha.1.ktmb1.3",
    "description": "Kubernetes sandbox provider plugin for Paperclip environments",
    "license": "MIT",
    "homepage": "https://github.com/paperclipai/paperclip",
@@ -70,7 +70,7 @@ index 0000000..ac3bcd2
 +  return kubernetesProviderConfigSchema.parse(mergeFileConfig(input, path));
 +}
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
-index 87e18ae..44985d0 100644
+index 87e18ae..e9cf2df 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
 @@ -18,11 +18,7 @@
@@ -140,30 +140,8 @@ index 87e18ae..44985d0 100644
    } else {
      await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
    }
-@@ -191,3 +188,21 @@ export async function destroyLeaseResources(
-     );
-   }
- }
-+
-+/**
-+ * Stop a pod for good and wait until it is gone. A pod cannot be stopped and
-+ * kept, so the only honest answer to "stop" is "destroyed", and only once the
-+ * API server no longer knows the pod.
-+ */
-+export async function stopPodLease(
-+  clients: KubeClients,
-+  input: DestroyLeaseInput,
-+  opts: { timeoutMs?: number; pollMs?: number } = {},
-+): Promise<void> {
-+  await destroyLeaseResources(clients, input);
-+  const deadline = Date.now() + (opts.timeoutMs ?? 45_000);
-+  while ((await execOrchestrator("pod").findPod(clients, input.namespace, input.name)) !== null) {
-+    if (Date.now() >= deadline) throw new Error(`Pod ${input.namespace}/${input.name} is still there after it was deleted`);
-+    await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? 1_000));
-+  }
-+}
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
-index c10ab84..6c75ffa 100644
+index c10ab84..da3cde2 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
 @@ -1,7 +1,7 @@
@@ -171,7 +149,7 @@ index c10ab84..6c75ffa 100644
  
  const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
 -const PLUGIN_VERSION = "0.1.0-alpha.1";
-+const PLUGIN_VERSION = "0.1.0-alpha.1.ktmb1.2";
++const PLUGIN_VERSION = "0.1.0-alpha.1.ktmb1.3";
  
  const manifest: PaperclipPluginManifestV1 = {
    id: PLUGIN_ID,
@@ -219,7 +197,7 @@ index c10ab84..6c75ffa 100644
      },
    ],
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
-index 8ae47de..70e4ff2 100644
+index 8ae47de..fe128fd 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
 @@ -11,6 +11,7 @@ import type {
@@ -230,7 +208,7 @@ index 8ae47de..70e4ff2 100644
    PluginEnvironmentResumeLeaseParams,
    PluginEnvironmentSyncInParams,
    PluginEnvironmentSyncOutParams,
-@@ -32,13 +33,15 @@ import { ensureTenant } from "./tenant-orchestrator.js";
+@@ -32,13 +33,16 @@ import { ensureTenant } from "./tenant-orchestrator.js";
  import { createPerRunSecret } from "./secret-manager.js";
  import { FastUploadInterceptor } from "./upload-interceptor.js";
  import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
@@ -243,12 +221,12 @@ index 8ae47de..70e4ff2 100644
  } from "./sandbox-cr-orchestrator.js";
  import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
  import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
--import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
-+import { checkLeaseResumable, destroyLeaseResources, stopPodLease } from "./lease-lifecycle.js";
+ import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
++import { stopPodKeepingFiles } from "./pod-stop.js";
  import {
    appendNetworkEgressDenyHint,
    createScopedNetworkEgressPolicyOrReleaseWorkload,
-@@ -148,7 +151,7 @@ async function resolveSyncPodExec(
+@@ -148,7 +152,7 @@ async function resolveSyncPodExec(
      throw new Error("Kubernetes file sync requires a provider lease ID.");
    }
  
@@ -257,7 +235,7 @@ index 8ae47de..70e4ff2 100644
    const namespace =
      typeof lease.metadata?.namespace === "string"
        ? lease.metadata.namespace
-@@ -156,9 +159,9 @@ async function resolveSyncPodExec(
+@@ -156,9 +160,9 @@ async function resolveSyncPodExec(
  
    const leaseBackend =
      typeof lease.metadata?.backend === "string"
@@ -269,7 +247,7 @@ index 8ae47de..70e4ff2 100644
      throw new Error(
        `Kubernetes file sync is only supported on the sandbox-cr backend (lease backend: ${leaseBackend}).`,
      );
-@@ -174,7 +177,7 @@ async function resolveSyncPodExec(
+@@ -174,7 +178,7 @@ async function resolveSyncPodExec(
    // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
    // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
    if (!readySandboxesByLease.has(lease.providerLeaseId)) {
@@ -278,7 +256,7 @@ index 8ae47de..70e4ff2 100644
        timeoutMs,
        pollMs: 2000,
      });
-@@ -184,7 +187,7 @@ async function resolveSyncPodExec(
+@@ -184,7 +188,7 @@ async function resolveSyncPodExec(
    const podName =
      typeof lease.metadata?.podName === "string" && lease.metadata.podName
        ? lease.metadata.podName
@@ -287,7 +265,7 @@ index 8ae47de..70e4ff2 100644
    if (!podName) {
      throw new Error("Kubernetes file sync could not resolve the Sandbox pod name.");
    }
-@@ -213,7 +216,7 @@ const plugin = definePlugin({
+@@ -213,7 +217,7 @@ const plugin = definePlugin({
    async onEnvironmentValidateConfig(
      params: PluginEnvironmentValidateConfigParams,
    ): Promise<PluginEnvironmentValidationResult> {
@@ -296,7 +274,7 @@ index 8ae47de..70e4ff2 100644
      if (!parsed.success) {
        return {
          ok: false,
-@@ -241,7 +244,7 @@ const plugin = definePlugin({
+@@ -241,7 +245,7 @@ const plugin = definePlugin({
    async onEnvironmentProbe(
      params: PluginEnvironmentProbeParams,
    ): Promise<PluginEnvironmentProbeResult> {
@@ -305,7 +283,7 @@ index 8ae47de..70e4ff2 100644
      if (!parsed.success) {
        return {
          ok: false,
-@@ -299,7 +302,7 @@ const plugin = definePlugin({
+@@ -299,7 +303,7 @@ const plugin = definePlugin({
        executionWorkspaceSettings?: Record<string, unknown> | null;
      },
    ): Promise<PluginEnvironmentLease> {
@@ -314,7 +292,7 @@ index 8ae47de..70e4ff2 100644
      const namespace = deriveTenantNamespace(config, params.companyId);
  
      // The adapter for THIS run is the agent's adapter (params.adapterType) when
-@@ -336,7 +339,7 @@ const plugin = definePlugin({
+@@ -336,7 +340,7 @@ const plugin = definePlugin({
      // exist before we try to create the Job.
      const adapterDefaults = getAdapterDefaults(effectiveAdapterType, config.adapters);
  
@@ -323,7 +301,7 @@ index 8ae47de..70e4ff2 100644
        namespace,
        companyId: params.companyId,
        paperclipServerNamespace: PAPERCLIP_SERVER_NAMESPACE,
-@@ -359,18 +362,23 @@ const plugin = definePlugin({
+@@ -359,18 +363,23 @@ const plugin = definePlugin({
        adapterType: effectiveAdapterType,
      });
  
@@ -353,7 +331,7 @@ index 8ae47de..70e4ff2 100644
            namespace,
            sandboxName: jobName,
            adapterType: effectiveAdapterType,
-@@ -381,6 +389,9 @@ const plugin = definePlugin({
+@@ -381,6 +390,9 @@ const plugin = definePlugin({
            resources: config.defaultResources ?? {},
            runtimeClassName: config.runtimeClassName,
            imagePullSecrets: config.imagePullSecrets,
@@ -363,7 +341,7 @@ index 8ae47de..70e4ff2 100644
          })
        : buildJobManifest({
            namespace,
-@@ -407,8 +418,7 @@ const plugin = definePlugin({
+@@ -407,8 +419,7 @@ const plugin = definePlugin({
          runId: params.runId,
          workloadName: jobName,
          ownerReference: {
@@ -373,7 +351,7 @@ index 8ae47de..70e4ff2 100644
            name: jobName,
            uid: ownerUid,
            controller: false,
-@@ -437,8 +447,8 @@ const plugin = definePlugin({
+@@ -437,8 +448,8 @@ const plugin = definePlugin({
        namespace,
        secretName,
        runId: params.runId,
@@ -384,7 +362,7 @@ index 8ae47de..70e4ff2 100644
        ownerName: jobName,
        ownerUid,
        bootstrapToken,
-@@ -459,7 +469,9 @@ const plugin = definePlugin({
+@@ -459,7 +470,9 @@ const plugin = definePlugin({
        // Native file sync streams over a pod exec; only the sandbox-cr backend
        // exposes one. Flag the job backend so the server keeps the base64 fallback
        // rather than routing its sync to a hook that would reject immediately.
@@ -395,7 +373,7 @@ index 8ae47de..70e4ff2 100644
      };
  
      return {
-@@ -471,14 +483,14 @@ const plugin = definePlugin({
+@@ -471,14 +484,14 @@ const plugin = definePlugin({
    async onEnvironmentResumeLease(
      params: PluginEnvironmentResumeLeaseParams,
    ): Promise<PluginEnvironmentLease> {
@@ -412,7 +390,7 @@ index 8ae47de..70e4ff2 100644
          : config.backend;
      // acquireLease names the per-run Secret `${jobName}-env` and uses jobName
      // as the providerLeaseId, so the suffix fallback reconstructs it exactly.
-@@ -516,7 +528,7 @@ const plugin = definePlugin({
+@@ -516,7 +529,7 @@ const plugin = definePlugin({
      // A resumed lease starts with clean per-lease state: drop any stale upload
      // interceptor buffers a previous run on this lease may have left behind.
      uploadInterceptorsByLease.delete(params.providerLeaseId);
@@ -421,7 +399,7 @@ index 8ae47de..70e4ff2 100644
        // We just observed the Sandbox pod Ready, so the first exec on the
        // resumed lease can skip its readiness poll.
        readySandboxesByLease.add(params.providerLeaseId);
-@@ -538,7 +550,12 @@ const plugin = definePlugin({
+@@ -538,7 +551,12 @@ const plugin = definePlugin({
        }),
        // See acquireLease: only the sandbox-cr backend has a pod-exec channel for
        // native sync, so a resumed job lease must keep the base64 fallback.
@@ -435,7 +413,7 @@ index 8ae47de..70e4ff2 100644
      };
  
      return {
-@@ -573,7 +590,7 @@ const plugin = definePlugin({
+@@ -573,7 +591,7 @@ const plugin = definePlugin({
      params: PluginEnvironmentReleaseLeaseParams,
    ): Promise<void> {
      if (!params.providerLeaseId) return;
@@ -444,7 +422,7 @@ index 8ae47de..70e4ff2 100644
      const namespace =
        typeof params.leaseMetadata?.namespace === "string"
          ? params.leaseMetadata.namespace
-@@ -587,10 +604,10 @@ const plugin = definePlugin({
+@@ -587,10 +605,10 @@ const plugin = definePlugin({
  
      const leaseBackend =
        typeof params.leaseMetadata?.backend === "string"
@@ -457,37 +435,29 @@ index 8ae47de..70e4ff2 100644
  
      // Drop the FastUploadInterceptor associated with THIS lease (only).
      // Each lease has its own interceptor instance via uploadInterceptorsByLease,
-@@ -608,18 +625,47 @@ const plugin = definePlugin({
+@@ -608,18 +626,39 @@ const plugin = definePlugin({
      }
    },
  
-+  // Paperclip asks for a stop when a run fails before its work is saved.
-+  // Without an answer it never lets go of the lease, and the pod runs on.
++  // Paperclip asks for a stop when a run ends before its files are saved: a run
++  // that failed, and every review that sends work back.
 +  async onEnvironmentStopLease(
 +    params: PluginEnvironmentReleaseLeaseParams,
 +  ): Promise<PluginEnvironmentTerminationReceipt> {
-+    if (!params.providerLeaseId) throw new Error("Cannot stop a lease that has no pod");
++    const name = params.providerLeaseId;
++    if (!name) throw new Error("Cannot stop a lease that has no pod");
 +    const config = resolveProviderConfig(params.config);
 +    const metadata = params.leaseMetadata ?? {};
 +    if ((metadata.backend ?? config.backend) !== "pod") {
 +      throw new Error("Only the pod backend can stop a lease");
 +    }
-+    // Here the pod still holds files that Paperclip means to fetch, and it
-+    // does not accept "destroyed". Leave the pod alone.
-+    if (metadata.nativeWorkspaceExportResume !== undefined) {
-+      throw new Error("A pod cannot be stopped and kept; its unsaved files would be lost");
-+    }
-+    uploadInterceptorsByLease.delete(params.providerLeaseId);
-+    readySandboxesByLease.delete(params.providerLeaseId);
-+    const clients = makeKubeClients(createKubeConfig({ inCluster: config.inCluster, kubeconfig: config.kubeconfig }));
-+    await stopPodLease(clients, {
-+      namespace: typeof metadata.namespace === "string" ? metadata.namespace : deriveTenantNamespace(config, params.companyId),
-+      name: params.providerLeaseId,
-+      backend: "pod",
-+      podName: null,
-+      secretName: typeof metadata.secretName === "string" ? metadata.secretName : `${params.providerLeaseId}-env`,
-+    });
-+    return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
++    const namespace = typeof metadata.namespace === "string" ? metadata.namespace : deriveTenantNamespace(config, params.companyId);
++    uploadInterceptorsByLease.delete(name);
++    readySandboxesByLease.delete(name);
++    const kc = createKubeConfig({ inCluster: config.inCluster, kubeconfig: config.kubeconfig });
++    const state = await stopPodKeepingFiles(makeKubeClients(kc), { namespace, name }, (command, timeoutMs) =>
++      execInPod(kc, namespace, name, "agent", command, undefined, timeoutMs));
++    return { providerLeaseId: name, state };
 +  },
 +
    async onEnvironmentDestroyLease(
@@ -507,7 +477,7 @@ index 8ae47de..70e4ff2 100644
          : config.backend;
      const secretName =
        typeof params.leaseMetadata?.secretName === "string"
-@@ -667,7 +713,7 @@ const plugin = definePlugin({
+@@ -667,7 +706,7 @@ const plugin = definePlugin({
        };
      }
  
@@ -516,7 +486,7 @@ index 8ae47de..70e4ff2 100644
      const scopedNetworkEgress = parseScopedNetworkEgressGrant({
        networkEgress: lease.metadata?.scopedNetworkEgress,
      });
-@@ -679,7 +725,7 @@ const plugin = definePlugin({
+@@ -679,7 +718,7 @@ const plugin = definePlugin({
      // Determine which backend this lease was created with.
      const leaseBackend =
        typeof lease.metadata?.backend === "string"
@@ -525,7 +495,7 @@ index 8ae47de..70e4ff2 100644
          : config.backend;
  
      const kc = createKubeConfig({
-@@ -693,7 +739,7 @@ const plugin = definePlugin({
+@@ -693,7 +732,7 @@ const plugin = definePlugin({
          ? timeoutMs
          : config.podActivityDeadlineSec * 1000;
  
@@ -534,7 +504,7 @@ index 8ae47de..70e4ff2 100644
        // ── Sandbox-CR backend ──────────────────────────────────────────────────
        // 1. Ensure the Sandbox pod is Ready (wait only on first exec for this lease).
        // 2. Exec the command into the running pod.
-@@ -716,7 +762,7 @@ const plugin = definePlugin({
+@@ -716,7 +755,7 @@ const plugin = definePlugin({
  
        if (!podAlreadyKnownReady) {
          try {
@@ -543,7 +513,7 @@ index 8ae47de..70e4ff2 100644
              clients,
              namespace,
              lease.providerLeaseId,
-@@ -732,7 +778,7 @@ const plugin = definePlugin({
+@@ -732,7 +771,7 @@ const plugin = definePlugin({
                stderr: `Sandbox pod did not become Ready within ${effectiveTimeoutMs}ms`,
                metadata: {
                  provider: "kubernetes",
@@ -552,7 +522,7 @@ index 8ae47de..70e4ff2 100644
                  namespace,
                  sandboxName: lease.providerLeaseId,
                },
-@@ -744,7 +790,7 @@ const plugin = definePlugin({
+@@ -744,7 +783,7 @@ const plugin = definePlugin({
  
        // Resolve pod name (may now be populated in Sandbox status).
        if (!podName) {
@@ -561,7 +531,7 @@ index 8ae47de..70e4ff2 100644
            clients,
            namespace,
            lease.providerLeaseId,
-@@ -759,7 +805,7 @@ const plugin = definePlugin({
+@@ -759,7 +798,7 @@ const plugin = definePlugin({
            stderr: "Sandbox pod is Ready but podName could not be resolved.",
            metadata: {
              provider: "kubernetes",
@@ -570,7 +540,7 @@ index 8ae47de..70e4ff2 100644
              namespace,
              sandboxName: lease.providerLeaseId,
            },
-@@ -790,7 +836,7 @@ const plugin = definePlugin({
+@@ -790,7 +829,7 @@ const plugin = definePlugin({
              stderr: "",
              metadata: {
                provider: "kubernetes",
@@ -579,7 +549,7 @@ index 8ae47de..70e4ff2 100644
                namespace,
                sandboxName: lease.providerLeaseId,
                podName,
-@@ -839,7 +885,7 @@ const plugin = definePlugin({
+@@ -839,7 +878,7 @@ const plugin = definePlugin({
                stderr: `fast-upload flush failed: ${err instanceof Error ? err.message : String(err)}`,
                metadata: {
                  provider: "kubernetes",
@@ -588,7 +558,7 @@ index 8ae47de..70e4ff2 100644
                  namespace,
                  sandboxName: lease.providerLeaseId,
                  podName,
-@@ -854,7 +900,7 @@ const plugin = definePlugin({
+@@ -854,7 +893,7 @@ const plugin = definePlugin({
              stderr: flushResult.stderr,
              metadata: {
                provider: "kubernetes",
@@ -597,7 +567,7 @@ index 8ae47de..70e4ff2 100644
                namespace,
                sandboxName: lease.providerLeaseId,
                podName,
-@@ -909,7 +955,7 @@ const plugin = definePlugin({
+@@ -909,7 +948,7 @@ const plugin = definePlugin({
            stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
            metadata: {
              provider: "kubernetes",
@@ -606,7 +576,7 @@ index 8ae47de..70e4ff2 100644
              namespace,
              sandboxName: lease.providerLeaseId,
              podName,
-@@ -924,7 +970,7 @@ const plugin = definePlugin({
+@@ -924,7 +963,7 @@ const plugin = definePlugin({
          stderr: appendNetworkEgressDenyHint(execResult.stderr, scopedNetworkEgress),
          metadata: {
            provider: "kubernetes",
@@ -739,6 +709,79 @@ index 0000000..ac00874
 +    throw new SandboxCrTimeoutError(namespace, name, opts.timeoutMs);
 +  },
 +};
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/pod-stop.ts b/packages/plugins/sandbox-providers/kubernetes/src/pod-stop.ts
+new file mode 100644
+index 0000000..8d7ef53
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/src/pod-stop.ts
+@@ -0,0 +1,67 @@
++import type { KubeClients } from "./kube-client.js";
++import { isKubeNotFoundError } from "./lease-lifecycle.js";
++
++/**
++ * Ends every process in the pod except the ones that keep it alive: PID 1
++ * (tini), its first child and that one's children (`sh -c "sleep infinity"`).
++ * Orphans of the agent also become children of PID 1, but with higher numbers:
++ * the kernel does not hand out numbers below 300 a second time.
++ *
++ * One Node process, because a shell would have to start others to do this. It
++ * succeeds only after several looks in a row that found nothing to end.
++ */
++export const STOP_SCRIPT = String.raw`
++const fs = require("node:fs");
++const list = () => fs.readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d)).flatMap((d) => {
++  try {
++    const stat = fs.readFileSync("/proc/" + d + "/stat", "utf8");
++    const [state, parent] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
++    return [{ pid: Number(d), state, parent: Number(parent) }];
++  } catch { return []; }
++});
++const first = Math.min(...list().filter((p) => p.parent === 1).map((p) => p.pid));
++if (!(first < 300)) { console.error("cannot tell which processes keep the pod alive"); process.exit(2); }
++const deadline = Date.now() + 20000;
++let quiet = 0;
++const look = () => {
++  const rest = list().filter((p) => p.pid !== 1 && p.pid !== process.pid && p.pid !== first && p.parent !== first && p.state !== "Z" && p.state !== "X");
++  for (const p of rest) { try { process.kill(p.pid, "SIGKILL"); } catch {} }
++  quiet = rest.length ? 0 : quiet + 1;
++  if (quiet >= 5) { process.stdout.write("stopped"); process.exit(0); }
++  if (Date.now() > deadline) { console.error("still running: " + rest.map((p) => p.pid).join(" ")); process.exit(3); }
++  setTimeout(look, rest.length ? 5 : 100);
++};
++look();
++`;
++
++export type ExecInAgent = (command: string[], timeoutMs: number) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
++
++/**
++ * Paperclip's "stop and keep": it then opens the pod again, saves the files and
++ * only after that asks for the pod to be destroyed. So this never deletes a pod
++ * that runs. "destroyed" is for one that is gone or has ended, whose files
++ * nobody can reach any more. Anything else is an error, and Paperclip asks again.
++ */
++export async function stopPodKeepingFiles(
++  clients: KubeClients,
++  target: { namespace: string; name: string },
++  exec: ExecInAgent,
++): Promise<"stopped" | "destroyed"> {
++  let pod: { metadata?: { deletionTimestamp?: unknown }; status?: { phase?: string } };
++  try {
++    pod = (await clients.core.readNamespacedPod(target)) as typeof pod;
++  } catch (err) {
++    if (isKubeNotFoundError(err)) return "destroyed";
++    throw err;
++  }
++  const phase = pod.status?.phase;
++  if (phase === "Succeeded" || phase === "Failed") return "destroyed";
++  if (pod.metadata?.deletionTimestamp || phase !== "Running") {
++    throw new Error(`Pod ${target.namespace}/${target.name} is ${pod.metadata?.deletionTimestamp ? "going away" : phase ?? "in an unknown state"}; ask again`);
++  }
++  const result = await exec(["node", "-e", STOP_SCRIPT], 30_000);
++  if (result.exitCode !== 0 || result.stdout !== "stopped") {
++    throw new Error(`Could not confirm that pod ${target.namespace}/${target.name} has stopped: ${result.stderr.slice(0, 300)}`);
++  }
++  return "stopped";
++}
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
 index 59682cc..8452bf8 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
@@ -975,10 +1018,10 @@ index 7ad0ca4..f09c5c1 100644
 +});
 diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts
 new file mode 100644
-index 0000000..ba1447e
+index 0000000..f468c74
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,151 @@
 +import { mkdtempSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
@@ -986,7 +1029,8 @@ index 0000000..ba1447e
 +import { mergeFileConfig, readFileConfig, resolveProviderConfig } from "../../src/file-config.js";
 +import { buildPodManifest } from "../../src/pod-builder.js";
 +import { podOrchestrator } from "../../src/pod-orchestrator.js";
-+import { destroyLeaseResources, checkLeaseResumable, stopPodLease } from "../../src/lease-lifecycle.js";
++import { destroyLeaseResources, checkLeaseResumable } from "../../src/lease-lifecycle.js";
++import { STOP_SCRIPT, stopPodKeepingFiles } from "../../src/pod-stop.js";
 +import { kubernetesProviderConfigSchema } from "../../src/types.js";
 +import type { KubeClients } from "../../src/kube-client.js";
 +
@@ -1081,29 +1125,30 @@ index 0000000..ba1447e
 +});
 +
 +describe("stopping a pod", () => {
-+  const lease = { namespace: "ns", name: "p", backend: "pod" as const, podName: null, secretName: "p-env" };
-+  const deletes = () => ({ deleteNamespacedPod: vi.fn(async () => ({})), deleteNamespacedSecret: vi.fn(async () => ({})) });
++  const target = { namespace: "ns", name: "p" };
++  const running = async () => ({ status: { phase: "Running" } });
++  const ok = vi.fn(async () => ({ exitCode: 0, stdout: "stopped", stderr: "" }));
 +
-+  it("answers only when the pod is gone", async () => {
-+    const readNamespacedPod = vi.fn().mockResolvedValueOnce({ metadata: { deletionTimestamp: "now" } }).mockImplementation(notFound);
-+    const core = { ...deletes(), readNamespacedPod };
-+    await stopPodLease(clients(core), lease, opts);
-+    expect(core.deleteNamespacedPod).toHaveBeenCalledWith({ namespace: "ns", name: "p" });
-+    expect(core.deleteNamespacedSecret).toHaveBeenCalledTimes(1);
-+    expect(readNamespacedPod).toHaveBeenCalledTimes(2);
++  it("ends the processes and keeps the pod", async () => {
++    const deleteNamespacedPod = vi.fn();
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: running, deleteNamespacedPod }), target, ok)).resolves.toBe("stopped");
++    expect(ok).toHaveBeenCalledWith(["node", "-e", STOP_SCRIPT], expect.any(Number));
++    expect(deleteNamespacedPod).not.toHaveBeenCalled();
 +  });
 +
-+  it("does not claim that a pod which stays is gone", async () => {
-+    await expect(stopPodLease(clients({ ...deletes(), readNamespacedPod: async () => ({}) }), lease, opts))
-+      .rejects.toThrow(/still there/);
++  it.each([
++    [{ exitCode: 3, stdout: "", stderr: "still running: 42" }, /still running: 42/],
++    [{ exitCode: 0, stdout: "", stderr: "" }, /Could not confirm/],
++  ])("does not claim a stop it cannot confirm", async (result, message) => {
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: running }), target, async () => result)).rejects.toThrow(message);
 +  });
 +
-+  it("keeps a pod whose files Paperclip still wants", async () => {
-+    const { default: plugin } = await import("../../src/plugin.js");
-+    await expect(plugin.definition.onEnvironmentStopLease!({
-+      driverKey: "kubernetes", companyId: "c", environmentId: "e", providerLeaseId: "p", config: { inCluster: true, image: IMAGE },
-+      leaseMetadata: { backend: "pod", nativeWorkspaceExportResume: {} },
-+    } as never)).rejects.toThrow(/unsaved files/);
++  it("says destroyed only for a pod that is gone or has ended", async () => {
++    const never = async () => { throw new Error("no command may run"); };
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: notFound }), target, never)).resolves.toBe("destroyed");
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: async () => ({ status: { phase: "Failed" } }) }), target, never)).resolves.toBe("destroyed");
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: async () => ({ status: { phase: "Pending" } }) }), target, never)).rejects.toThrow(/ask again/);
++    await expect(stopPodKeepingFiles(clients({ readNamespacedPod: async () => ({ metadata: { deletionTimestamp: "now" }, status: { phase: "Running" } }) }), target, never)).rejects.toThrow(/going away/);
 +  });
 +});
 +
