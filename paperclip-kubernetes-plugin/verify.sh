@@ -42,7 +42,7 @@ child.stdout.on("data", (data) => {
   const reply = JSON.parse(line);
   if (!reply.result?.ok) fail(line);
   const methods = reply.result.supportedMethods ?? [];
-  for (const m of ["environmentAcquireLease", "environmentExecute", "environmentSyncIn", "environmentSyncOut"])
+  for (const m of ["environmentAcquireLease", "environmentExecute", "environmentStopLease", "environmentSyncIn", "environmentSyncOut"])
     if (!methods.includes(m)) fail(`the worker does not offer ${m}: ${methods}`);
   console.log(`OK: ${manifest.id} ${manifest.version}, the worker answers`);
   process.exit(0);
