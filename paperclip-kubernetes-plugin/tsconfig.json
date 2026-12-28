@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "/src",
+    "types": ["node"],
+    "paths": {
+      "@paperclipai/plugin-sdk": ["/src/packages/plugins/sdk/src/index.ts"],
+      "@paperclipai/shared": ["/src/packages/shared/src/index.ts"]
+    }
+  }
+}

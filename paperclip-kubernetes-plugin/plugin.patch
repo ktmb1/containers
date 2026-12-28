@@ -1,0 +1,980 @@
+diff --git a/packages/plugins/sandbox-providers/kubernetes/package.json b/packages/plugins/sandbox-providers/kubernetes/package.json
+index 649e67a..9810a0e 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/package.json
++++ b/packages/plugins/sandbox-providers/kubernetes/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@paperclipai/plugin-kubernetes",
+-  "version": "0.1.0-alpha.1",
++  "version": "0.1.0-alpha.1.ktmb1.1",
+   "description": "Kubernetes sandbox provider plugin for Paperclip environments",
+   "license": "MIT",
+   "homepage": "https://github.com/paperclipai/paperclip",
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/adapter-defaults.ts b/packages/plugins/sandbox-providers/kubernetes/src/adapter-defaults.ts
+index eb19679..f6337a5 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/adapter-defaults.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/adapter-defaults.ts
+@@ -10,6 +10,15 @@ export interface AdapterDefaults {
+ }
+ 
+ const REGISTRY: Record<string, AdapterDefaults> = {
++  // Paperclip's own runner. The server copies it into the pod and hands each
++  // run its credentials, so none are taken from here. The image normally comes
++  // from the `image` setting.
++  paperclip_runner: {
++    runtimeImage: "ghcr.io/paperclipai/paperclip:latest",
++    envKeys: [],
++    allowFqdns: ["api.anthropic.com"],
++    probeCommand: ["node", "--version"],
++  },
+   claude_local: {
+     runtimeImage: "ghcr.io/paperclipai/agent-runtime-claude:v1",
+     envKeys: ["ANTHROPIC_API_KEY"],
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/file-config.ts b/packages/plugins/sandbox-providers/kubernetes/src/file-config.ts
+new file mode 100644
+index 0000000..ac3bcd2
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/src/file-config.ts
+@@ -0,0 +1,33 @@
++import { readFileSync } from "node:fs";
++import { kubernetesProviderConfigSchema, type KubernetesProviderConfig } from "./types.js";
++
++/**
++ * Settings kept as code: a JSON file with any of this provider's settings,
++ * mounted into the server. What it names wins over the environment's page.
++ * The path is fixed because a plugin worker gets almost none of the server's
++ * environment variables.
++ */
++export const FILE_CONFIG_PATH = "/etc/paperclip-kubernetes/config.json";
++
++export function readFileConfig(path: string = FILE_CONFIG_PATH): Record<string, unknown> {
++  let text: string;
++  try {
++    text = readFileSync(path, "utf8");
++  } catch (err) {
++    if ((err as { code?: string }).code === "ENOENT") return {};
++    throw err;
++  }
++  const value: unknown = JSON.parse(text);
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    throw new Error(`${path} must hold a JSON object`);
++  }
++  return value as Record<string, unknown>;
++}
++
++export function mergeFileConfig(input: unknown, path?: string): Record<string, unknown> {
++  return { ...((input ?? {}) as Record<string, unknown>), ...readFileConfig(path) };
++}
++
++export function resolveProviderConfig(input: unknown, path?: string): KubernetesProviderConfig {
++  return kubernetesProviderConfigSchema.parse(mergeFileConfig(input, path));
++}
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
+index 87e18ae..e9cf2df 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
+@@ -18,11 +18,7 @@
+ 
+ import type { KubeClients } from "./kube-client.js";
+ import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
+-import {
+-  deleteSandboxCr,
+-  findPodForSandbox,
+-  waitForSandboxReady,
+-} from "./sandbox-cr-orchestrator.js";
++import { execOrchestrator, isExecBackend } from "./pod-orchestrator.js";
+ 
+ /** True when a Kubernetes API error means "resource not found" (HTTP 404). */
+ export function isKubeNotFoundError(err: unknown): boolean {
+@@ -47,7 +43,7 @@ export interface ResumeCheckInput {
+   namespace: string;
+   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+   name: string;
+-  backend: "sandbox-cr" | "job";
++  backend: "sandbox-cr" | "pod" | "job";
+   /** Bounded wait for an existing Sandbox pod to report Ready. */
+   readyTimeoutMs?: number;
+   pollMs?: number;
+@@ -64,12 +60,13 @@ export async function checkLeaseResumable(
+   clients: KubeClients,
+   input: ResumeCheckInput,
+ ): Promise<ResumeCheckResult> {
+-  if (input.backend === "sandbox-cr") {
++  if (isExecBackend(input.backend)) {
++    const orchestrator = execOrchestrator(input.backend);
+     // Bounded wait for the Sandbox to report Ready. waitForSandboxReady fails
+     // fast on Failed/Terminating; a timeout means the pod never came up. None
+     // of those states are resumable — k8s pods cannot be restarted in place.
+     try {
+-      await waitForSandboxReady(clients, input.namespace, input.name, {
++      await orchestrator.waitForCompletion(clients, input.namespace, input.name, {
+         timeoutMs: input.readyTimeoutMs ?? 30_000,
+         pollMs: input.pollMs ?? 1_000,
+       });
+@@ -85,7 +82,7 @@ export async function checkLeaseResumable(
+ 
+     let podName: string | null;
+     try {
+-      podName = await findPodForSandbox(clients, input.namespace, input.name);
++      podName = await orchestrator.findPod(clients, input.namespace, input.name);
+     } catch (err) {
+       // CR deleted between the readiness check and the pod lookup.
+       if (isKubeNotFoundError(err)) {
+@@ -153,7 +150,7 @@ export interface DestroyLeaseInput {
+   namespace: string;
+   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+   name: string;
+-  backend: "sandbox-cr" | "job";
++  backend: "sandbox-cr" | "pod" | "job";
+   podName: string | null;
+   secretName: string | null;
+ }
+@@ -169,8 +166,8 @@ export async function destroyLeaseResources(
+   clients: KubeClients,
+   input: DestroyLeaseInput,
+ ): Promise<void> {
+-  if (input.backend === "sandbox-cr") {
+-    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
++  if (isExecBackend(input.backend)) {
++    await ignoreNotFound(execOrchestrator(input.backend).release(clients, input.namespace, input.name));
+   } else {
+     await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
+   }
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
+index c10ab84..a5500cf 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
+@@ -1,7 +1,7 @@
+ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+ 
+ const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
+-const PLUGIN_VERSION = "0.1.0-alpha.1";
++const PLUGIN_VERSION = "0.1.0-alpha.1.ktmb1.1";
+ 
+ const manifest: PaperclipPluginManifestV1 = {
+   id: PLUGIN_ID,
+@@ -104,15 +104,36 @@ const manifest: PaperclipPluginManifestV1 = {
+           },
+           backend: {
+             type: "string",
+-            enum: ["sandbox-cr", "job"],
++            enum: ["sandbox-cr", "pod", "job"],
+             description:
+-              "sandbox-cr (default, alpha — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
++              "sandbox-cr (default, alpha — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec) | pod (the sandbox-cr pod without the controller)",
++          },
++          image: {
++            type: "string",
++            description: "Image of the agent pods, pinned by digest (name@sha256:…). Required for Paperclip's own runner.",
++          },
++          manageTenant: {
++            type: "boolean",
++            description: "False when the namespace, ServiceAccount, quota and network policies are made elsewhere (default: true).",
++          },
++          nodeSelector: {
++            type: "object",
++            additionalProperties: { type: "string" },
++            description: "Node labels agent pods must match.",
++          },
++          tolerations: {
++            type: "array",
++            items: { type: "object" },
++            description: "Tolerations of agent pods.",
++          },
++          volumeSizes: {
++            type: "object",
++            additionalProperties: { type: "string" },
++            description: "Size limits of the scratch volumes: workspace, home, cache, tmp.",
+           },
+         },
+-        anyOf: [
+-          { required: ["inCluster"] },
+-          { required: ["kubeconfig"] },
+-        ],
++        // No `anyOf` on inCluster/kubeconfig: either may come from the settings
++        // file. The worker checks the merged settings.
+       },
+     },
+   ],
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
+index 8ae47de..70103cc 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
+@@ -32,8 +32,10 @@ import { ensureTenant } from "./tenant-orchestrator.js";
+ import { createPerRunSecret } from "./secret-manager.js";
+ import { FastUploadInterceptor } from "./upload-interceptor.js";
+ import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
++import { mergeFileConfig, resolveProviderConfig } from "./file-config.js";
++import { buildPodManifest } from "./pod-builder.js";
++import { execOrchestrator, isExecBackend } from "./pod-orchestrator.js";
+ import {
+-  sandboxCrOrchestrator,
+   SandboxCrTimeoutError,
+ } from "./sandbox-cr-orchestrator.js";
+ import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
+@@ -148,7 +150,7 @@ async function resolveSyncPodExec(
+     throw new Error("Kubernetes file sync requires a provider lease ID.");
+   }
+ 
+-  const config = kubernetesProviderConfigSchema.parse(params.config);
++  const config = resolveProviderConfig(params.config);
+   const namespace =
+     typeof lease.metadata?.namespace === "string"
+       ? lease.metadata.namespace
+@@ -156,9 +158,9 @@ async function resolveSyncPodExec(
+ 
+   const leaseBackend =
+     typeof lease.metadata?.backend === "string"
+-      ? (lease.metadata.backend as "sandbox-cr" | "job")
++      ? (lease.metadata.backend as "sandbox-cr" | "pod" | "job")
+       : config.backend;
+-  if (leaseBackend !== "sandbox-cr") {
++  if (!isExecBackend(leaseBackend)) {
+     throw new Error(
+       `Kubernetes file sync is only supported on the sandbox-cr backend (lease backend: ${leaseBackend}).`,
+     );
+@@ -174,7 +176,7 @@ async function resolveSyncPodExec(
+   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
+   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
+   if (!readySandboxesByLease.has(lease.providerLeaseId)) {
+-    await sandboxCrOrchestrator.waitForCompletion(clients, namespace, lease.providerLeaseId, {
++    await execOrchestrator(leaseBackend).waitForCompletion(clients, namespace, lease.providerLeaseId, {
+       timeoutMs,
+       pollMs: 2000,
+     });
+@@ -184,7 +186,7 @@ async function resolveSyncPodExec(
+   const podName =
+     typeof lease.metadata?.podName === "string" && lease.metadata.podName
+       ? lease.metadata.podName
+-      : await sandboxCrOrchestrator.findPod(clients, namespace, lease.providerLeaseId);
++      : await execOrchestrator(leaseBackend).findPod(clients, namespace, lease.providerLeaseId);
+   if (!podName) {
+     throw new Error("Kubernetes file sync could not resolve the Sandbox pod name.");
+   }
+@@ -213,7 +215,7 @@ const plugin = definePlugin({
+   async onEnvironmentValidateConfig(
+     params: PluginEnvironmentValidateConfigParams,
+   ): Promise<PluginEnvironmentValidationResult> {
+-    const parsed = kubernetesProviderConfigSchema.safeParse(params.config);
++    const parsed = kubernetesProviderConfigSchema.safeParse(mergeFileConfig(params.config));
+     if (!parsed.success) {
+       return {
+         ok: false,
+@@ -241,7 +243,7 @@ const plugin = definePlugin({
+   async onEnvironmentProbe(
+     params: PluginEnvironmentProbeParams,
+   ): Promise<PluginEnvironmentProbeResult> {
+-    const parsed = kubernetesProviderConfigSchema.safeParse(params.config);
++    const parsed = kubernetesProviderConfigSchema.safeParse(mergeFileConfig(params.config));
+     if (!parsed.success) {
+       return {
+         ok: false,
+@@ -299,7 +301,7 @@ const plugin = definePlugin({
+       executionWorkspaceSettings?: Record<string, unknown> | null;
+     },
+   ): Promise<PluginEnvironmentLease> {
+-    const config = kubernetesProviderConfigSchema.parse(params.config);
++    const config = resolveProviderConfig(params.config);
+     const namespace = deriveTenantNamespace(config, params.companyId);
+ 
+     // The adapter for THIS run is the agent's adapter (params.adapterType) when
+@@ -336,7 +338,7 @@ const plugin = definePlugin({
+     // exist before we try to create the Job.
+     const adapterDefaults = getAdapterDefaults(effectiveAdapterType, config.adapters);
+ 
+-    await ensureTenant(clients, {
++    if (config.manageTenant) await ensureTenant(clients, {
+       namespace,
+       companyId: params.companyId,
+       paperclipServerNamespace: PAPERCLIP_SERVER_NAMESPACE,
+@@ -359,18 +361,23 @@ const plugin = definePlugin({
+       adapterType: effectiveAdapterType,
+     });
+ 
+-    const image = resolveImage(
++    const image = config.image ?? resolveImage(
+       { imageOverride: null },
+       adapterDefaults,
+       { imageAllowList: config.imageAllowList, imageRegistry: config.imageRegistry },
+     );
+ 
+     // Pick the orchestrator and build the appropriate manifest based on backend.
+-    const isSandboxCrBackend = config.backend === "sandbox-cr";
+-    const orchestrator = isSandboxCrBackend ? sandboxCrOrchestrator : jobOrchestrator;
+-
+-    const manifest = isSandboxCrBackend
+-      ? buildSandboxCrManifest({
++    const execBackend = isExecBackend(config.backend) ? config.backend : null;
++    const orchestrator = execBackend ? execOrchestrator(execBackend) : jobOrchestrator;
++    const owner = {
++      "sandbox-cr": { apiVersion: "agents.x-k8s.io/v1alpha1", kind: "Sandbox" },
++      pod: { apiVersion: "v1", kind: "Pod" },
++      job: { apiVersion: "batch/v1", kind: "Job" },
++    }[config.backend];
++
++    const manifest = execBackend
++      ? (execBackend === "pod" ? buildPodManifest : buildSandboxCrManifest)({
+           namespace,
+           sandboxName: jobName,
+           adapterType: effectiveAdapterType,
+@@ -381,6 +388,9 @@ const plugin = definePlugin({
+           resources: config.defaultResources ?? {},
+           runtimeClassName: config.runtimeClassName,
+           imagePullSecrets: config.imagePullSecrets,
++          nodeSelector: config.nodeSelector,
++          tolerations: config.tolerations,
++          volumeSizes: config.volumeSizes,
+         })
+       : buildJobManifest({
+           namespace,
+@@ -407,8 +417,7 @@ const plugin = definePlugin({
+         runId: params.runId,
+         workloadName: jobName,
+         ownerReference: {
+-          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+-          kind: isSandboxCrBackend ? "Sandbox" : "Job",
++          ...owner,
+           name: jobName,
+           uid: ownerUid,
+           controller: false,
+@@ -437,8 +446,8 @@ const plugin = definePlugin({
+       namespace,
+       secretName,
+       runId: params.runId,
+-      ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
+-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
++      ownerKind: owner.kind,
++      ownerApiVersion: owner.apiVersion,
+       ownerName: jobName,
+       ownerUid,
+       bootstrapToken,
+@@ -459,7 +468,9 @@ const plugin = definePlugin({
+       // Native file sync streams over a pod exec; only the sandbox-cr backend
+       // exposes one. Flag the job backend so the server keeps the base64 fallback
+       // rather than routing its sync to a hook that would reject immediately.
+-      nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
++      nativeFileSyncUnsupported: !execBackend,
++      image,
++      remoteCwd: "/workspace",
+     };
+ 
+     return {
+@@ -471,14 +482,14 @@ const plugin = definePlugin({
+   async onEnvironmentResumeLease(
+     params: PluginEnvironmentResumeLeaseParams,
+   ): Promise<PluginEnvironmentLease> {
+-    const config = kubernetesProviderConfigSchema.parse(params.config);
++    const config = resolveProviderConfig(params.config);
+     const namespace =
+       typeof params.leaseMetadata?.namespace === "string"
+         ? params.leaseMetadata.namespace
+         : deriveTenantNamespace(config, params.companyId);
+     const leaseBackend =
+       typeof params.leaseMetadata?.backend === "string"
+-        ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
++        ? (params.leaseMetadata.backend as "sandbox-cr" | "pod" | "job")
+         : config.backend;
+     // acquireLease names the per-run Secret `${jobName}-env` and uses jobName
+     // as the providerLeaseId, so the suffix fallback reconstructs it exactly.
+@@ -516,7 +527,7 @@ const plugin = definePlugin({
+     // A resumed lease starts with clean per-lease state: drop any stale upload
+     // interceptor buffers a previous run on this lease may have left behind.
+     uploadInterceptorsByLease.delete(params.providerLeaseId);
+-    if (leaseBackend === "sandbox-cr") {
++    if (isExecBackend(leaseBackend)) {
+       // We just observed the Sandbox pod Ready, so the first exec on the
+       // resumed lease can skip its readiness poll.
+       readySandboxesByLease.add(params.providerLeaseId);
+@@ -538,7 +549,12 @@ const plugin = definePlugin({
+       }),
+       // See acquireLease: only the sandbox-cr backend has a pod-exec channel for
+       // native sync, so a resumed job lease must keep the base64 fallback.
+-      nativeFileSyncUnsupported: leaseBackend !== "sandbox-cr",
++      nativeFileSyncUnsupported: !isExecBackend(leaseBackend),
++      image: typeof params.leaseMetadata?.image === "string" ? params.leaseMetadata.image : null,
++      remoteCwd:
++        typeof params.leaseMetadata?.remoteCwd === "string" && params.leaseMetadata.remoteCwd.trim().length > 0
++          ? params.leaseMetadata.remoteCwd
++          : "/workspace",
+     };
+ 
+     return {
+@@ -573,7 +589,7 @@ const plugin = definePlugin({
+     params: PluginEnvironmentReleaseLeaseParams,
+   ): Promise<void> {
+     if (!params.providerLeaseId) return;
+-    const config = kubernetesProviderConfigSchema.parse(params.config);
++    const config = resolveProviderConfig(params.config);
+     const namespace =
+       typeof params.leaseMetadata?.namespace === "string"
+         ? params.leaseMetadata.namespace
+@@ -587,10 +603,10 @@ const plugin = definePlugin({
+ 
+     const leaseBackend =
+       typeof params.leaseMetadata?.backend === "string"
+-        ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
++        ? (params.leaseMetadata.backend as "sandbox-cr" | "pod" | "job")
+         : config.backend;
+     const releaseOrchestrator =
+-      leaseBackend === "sandbox-cr" ? sandboxCrOrchestrator : jobOrchestrator;
++      isExecBackend(leaseBackend) ? execOrchestrator(leaseBackend) : jobOrchestrator;
+ 
+     // Drop the FastUploadInterceptor associated with THIS lease (only).
+     // Each lease has its own interceptor instance via uploadInterceptorsByLease,
+@@ -612,14 +628,14 @@ const plugin = definePlugin({
+     params: PluginEnvironmentDestroyLeaseParams,
+   ): Promise<void> {
+     if (!params.providerLeaseId) return;
+-    const config = kubernetesProviderConfigSchema.parse(params.config);
++    const config = resolveProviderConfig(params.config);
+     const namespace =
+       typeof params.leaseMetadata?.namespace === "string"
+         ? params.leaseMetadata.namespace
+         : deriveTenantNamespace(config, params.companyId);
+     const leaseBackend =
+       typeof params.leaseMetadata?.backend === "string"
+-        ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
++        ? (params.leaseMetadata.backend as "sandbox-cr" | "pod" | "job")
+         : config.backend;
+     const secretName =
+       typeof params.leaseMetadata?.secretName === "string"
+@@ -667,7 +683,7 @@ const plugin = definePlugin({
+       };
+     }
+ 
+-    const config = kubernetesProviderConfigSchema.parse(params.config);
++    const config = resolveProviderConfig(params.config);
+     const scopedNetworkEgress = parseScopedNetworkEgressGrant({
+       networkEgress: lease.metadata?.scopedNetworkEgress,
+     });
+@@ -679,7 +695,7 @@ const plugin = definePlugin({
+     // Determine which backend this lease was created with.
+     const leaseBackend =
+       typeof lease.metadata?.backend === "string"
+-        ? (lease.metadata.backend as "sandbox-cr" | "job")
++        ? (lease.metadata.backend as "sandbox-cr" | "pod" | "job")
+         : config.backend;
+ 
+     const kc = createKubeConfig({
+@@ -693,7 +709,7 @@ const plugin = definePlugin({
+         ? timeoutMs
+         : config.podActivityDeadlineSec * 1000;
+ 
+-    if (leaseBackend === "sandbox-cr") {
++    if (isExecBackend(leaseBackend)) {
+       // ── Sandbox-CR backend ──────────────────────────────────────────────────
+       // 1. Ensure the Sandbox pod is Ready (wait only on first exec for this lease).
+       // 2. Exec the command into the running pod.
+@@ -716,7 +732,7 @@ const plugin = definePlugin({
+ 
+       if (!podAlreadyKnownReady) {
+         try {
+-          await sandboxCrOrchestrator.waitForCompletion(
++          await execOrchestrator(leaseBackend).waitForCompletion(
+             clients,
+             namespace,
+             lease.providerLeaseId,
+@@ -732,7 +748,7 @@ const plugin = definePlugin({
+               stderr: `Sandbox pod did not become Ready within ${effectiveTimeoutMs}ms`,
+               metadata: {
+                 provider: "kubernetes",
+-                backend: "sandbox-cr",
++                backend: leaseBackend,
+                 namespace,
+                 sandboxName: lease.providerLeaseId,
+               },
+@@ -744,7 +760,7 @@ const plugin = definePlugin({
+ 
+       // Resolve pod name (may now be populated in Sandbox status).
+       if (!podName) {
+-        podName = await sandboxCrOrchestrator.findPod(
++        podName = await execOrchestrator(leaseBackend).findPod(
+           clients,
+           namespace,
+           lease.providerLeaseId,
+@@ -759,7 +775,7 @@ const plugin = definePlugin({
+           stderr: "Sandbox pod is Ready but podName could not be resolved.",
+           metadata: {
+             provider: "kubernetes",
+-            backend: "sandbox-cr",
++            backend: leaseBackend,
+             namespace,
+             sandboxName: lease.providerLeaseId,
+           },
+@@ -790,7 +806,7 @@ const plugin = definePlugin({
+             stderr: "",
+             metadata: {
+               provider: "kubernetes",
+-              backend: "sandbox-cr",
++              backend: leaseBackend,
+               namespace,
+               sandboxName: lease.providerLeaseId,
+               podName,
+@@ -839,7 +855,7 @@ const plugin = definePlugin({
+               stderr: `fast-upload flush failed: ${err instanceof Error ? err.message : String(err)}`,
+               metadata: {
+                 provider: "kubernetes",
+-                backend: "sandbox-cr",
++                backend: leaseBackend,
+                 namespace,
+                 sandboxName: lease.providerLeaseId,
+                 podName,
+@@ -854,7 +870,7 @@ const plugin = definePlugin({
+             stderr: flushResult.stderr,
+             metadata: {
+               provider: "kubernetes",
+-              backend: "sandbox-cr",
++              backend: leaseBackend,
+               namespace,
+               sandboxName: lease.providerLeaseId,
+               podName,
+@@ -909,7 +925,7 @@ const plugin = definePlugin({
+           stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
+           metadata: {
+             provider: "kubernetes",
+-            backend: "sandbox-cr",
++            backend: leaseBackend,
+             namespace,
+             sandboxName: lease.providerLeaseId,
+             podName,
+@@ -924,7 +940,7 @@ const plugin = definePlugin({
+         stderr: appendNetworkEgressDenyHint(execResult.stderr, scopedNetworkEgress),
+         metadata: {
+           provider: "kubernetes",
+-          backend: "sandbox-cr",
++          backend: leaseBackend,
+           namespace,
+           sandboxName: lease.providerLeaseId,
+           podName,
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/pod-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/pod-builder.ts
+new file mode 100644
+index 0000000..4adf8dc
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/src/pod-builder.ts
+@@ -0,0 +1,21 @@
++import { buildSandboxCrManifest, type BuildSandboxCrManifestInput } from "./sandbox-cr-builder.js";
++
++/**
++ * The `pod` backend: the pod a Sandbox CR would describe, created directly.
++ *
++ * It needs no controller and no CRD in the cluster, and so no controller with
++ * cluster-wide rights over pods. The pod spec is taken from the Sandbox
++ * manifest, so that both backends keep the same security baseline.
++ */
++export function buildPodManifest(input: BuildSandboxCrManifestInput): Record<string, unknown> {
++  const sandbox = buildSandboxCrManifest(input) as {
++    spec: { podTemplate: { metadata: { labels: Record<string, string> }; spec: Record<string, unknown> } };
++  };
++  const { metadata, spec } = sandbox.spec.podTemplate;
++  return {
++    apiVersion: "v1",
++    kind: "Pod",
++    metadata: { name: input.sandboxName, namespace: input.namespace, labels: metadata.labels },
++    spec,
++  };
++}
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/pod-orchestrator.ts b/packages/plugins/sandbox-providers/kubernetes/src/pod-orchestrator.ts
+new file mode 100644
+index 0000000..ac00874
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/src/pod-orchestrator.ts
+@@ -0,0 +1,91 @@
++import type { KubeClients } from "./kube-client.js";
++import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
++import { SandboxCrTimeoutError, sandboxCrOrchestrator, streamSandboxLogs } from "./sandbox-cr-orchestrator.js";
++
++/** Backends whose pod waits for commands, as opposed to a one-shot Job. */
++export type ExecBackend = "sandbox-cr" | "pod";
++
++export function isExecBackend(backend: string): backend is ExecBackend {
++  return backend === "sandbox-cr" || backend === "pod";
++}
++
++export function execOrchestrator(backend: ExecBackend): SandboxOrchestrator {
++  return backend === "pod" ? podOrchestrator : sandboxCrOrchestrator;
++}
++
++interface PodView {
++  metadata?: { uid?: string; deletionTimestamp?: unknown };
++  status?: {
++    phase?: string;
++    reason?: string;
++    message?: string;
++    conditions?: { type?: string; status?: string }[];
++  };
++}
++
++async function readPod(clients: KubeClients, namespace: string, name: string): Promise<PodView> {
++  return (await clients.core.readNamespacedPod({ namespace, name })) as PodView;
++}
++
++function mapPod(pod: PodView): SandboxStatus {
++  const phase = pod.status?.phase ?? "Pending";
++  const known = phase === "Running" || phase === "Succeeded" || phase === "Failed" ? phase : "Pending";
++  return {
++    phase: known,
++    complete: false,
++    active: known === "Running" ? 1 : 0,
++    succeeded: known === "Succeeded" ? 1 : 0,
++    failed: known === "Failed" ? 1 : 0,
++    reason: pod.metadata?.deletionTimestamp ? "Terminating" : pod.status?.reason,
++    message: pod.status?.message,
++  };
++}
++
++export const podOrchestrator: SandboxOrchestrator = {
++  async claim(clients, namespace, manifest) {
++    const pod = (await clients.core.createNamespacedPod({ namespace, body: manifest as never })) as PodView;
++    if (!pod.metadata?.uid) throw new Error("Pod created without a UID");
++    return { uid: pod.metadata.uid };
++  },
++
++  async getStatus(clients, namespace, name) {
++    return mapPod(await readPod(clients, namespace, name));
++  },
++
++  // The pod is the workload, so its name is the lease's.
++  async findPod(clients, namespace, name) {
++    try {
++      await readPod(clients, namespace, name);
++      return name;
++    } catch (err) {
++      const e = err as { code?: number; statusCode?: number };
++      if ((e.code ?? e.statusCode) === 404) return null;
++      throw err;
++    }
++  },
++
++  streamLogs: streamSandboxLogs,
++
++  async release(clients, namespace, name) {
++    await clients.core.deleteNamespacedPod({ namespace, name });
++  },
++
++  async waitForCompletion(clients, namespace, name, opts) {
++    const deadline = Date.now() + opts.timeoutMs;
++    while (Date.now() < deadline) {
++      const pod = await readPod(clients, namespace, name);
++      if (pod.metadata?.deletionTimestamp) {
++        throw new Error(`Pod ${namespace}/${name} is Terminating — cannot wait for Ready`);
++      }
++      const phase = pod.status?.phase;
++      if (phase === "Failed" || phase === "Succeeded") {
++        throw new Error(
++          `Pod ${namespace}/${name} has ended (${phase}): ${pod.status?.reason ?? "unknown reason"} — ${pod.status?.message ?? ""}`,
++        );
++      }
++      if (pod.status?.conditions?.some((c) => c.type === "Ready" && c.status === "True")) return mapPod(pod);
++      await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? 2000));
++    }
++    throw new SandboxCrTimeoutError(namespace, name, opts.timeoutMs);
++  },
++};
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
+index 59682cc..74343c0 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
+@@ -30,6 +30,9 @@ export interface BuildSandboxCrManifestInput {
+   };
+   runtimeClassName?: string;
+   imagePullSecrets?: string[];
++  nodeSelector?: Record<string, string>;
++  tolerations?: Record<string, unknown>[];
++  volumeSizes?: { workspace?: string; home?: string; cache?: string; tmp?: string };
+ }
+ 
+ export function buildSandboxCrManifest(
+@@ -73,6 +76,12 @@ export function buildSandboxCrManifest(
+                 })),
+               }
+             : {}),
++          ...(input.nodeSelector && Object.keys(input.nodeSelector).length > 0
++            ? { nodeSelector: input.nodeSelector }
++            : {}),
++          ...(input.tolerations && input.tolerations.length > 0
++            ? { tolerations: input.tolerations }
++            : {}),
+           securityContext: {
+             runAsNonRoot: true,
+             runAsUser: 1000,
+@@ -129,10 +138,10 @@ export function buildSandboxCrManifest(
+             },
+           ],
+           volumes: [
+-            { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
+-            { name: "home", emptyDir: { sizeLimit: "1Gi" } },
+-            { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
+-            { name: "tmp", emptyDir: { sizeLimit: "2Gi" } },
++            { name: "workspace", emptyDir: { sizeLimit: input.volumeSizes?.workspace ?? "8Gi" } },
++            { name: "home", emptyDir: { sizeLimit: input.volumeSizes?.home ?? "1Gi" } },
++            { name: "cache", emptyDir: { sizeLimit: input.volumeSizes?.cache ?? "1Gi" } },
++            { name: "tmp", emptyDir: { sizeLimit: input.volumeSizes?.tmp ?? "2Gi" } },
+           ],
+         },
+       },
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/types.ts b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
+index e39ccac..9c4ecec 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/types.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
+@@ -64,8 +64,41 @@ export const kubernetesProviderConfigSchema = z
+      * - `"job"` — uses batch/v1 Job (stable fallback). One-shot entrypoint; does
+      *   NOT support multi-command exec. Use this for clusters without agent-sandbox
+      *   installed, or when you need stable (non-alpha) k8s APIs.
++     *
++     * - `"pod"` — the same long-lived pod as `sandbox-cr`, created directly.
++     *   Needs neither the controller nor its CRD.
+      */
+-    backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
++    backend: z.enum(["sandbox-cr", "pod", "job"]).default("sandbox-cr"),
++
++    /**
++     * The image agent pods run, as `name@sha256:…`. Paperclip's own runner is
++     * only allowed on an image that cannot change, so a digest is required.
++     */
++    image: z
++      .string()
++      .regex(/^[^\s@]+@sha256:[a-f0-9]{64}$/, "image must be pinned by digest: name@sha256:…")
++      .optional(),
++
++    /** False: the namespace, its account, quota and policies are somebody else's to make. */
++    manageTenant: z.boolean().default(true),
++
++    nodeSelector: z.record(z.string(), z.string()).default({}),
++    tolerations: z
++      .array(
++        z.object({
++          key: z.string().optional(),
++          operator: z.enum(["Exists", "Equal"]).optional(),
++          value: z.string().optional(),
++          effect: z.enum(["NoSchedule", "PreferNoSchedule", "NoExecute"]).optional(),
++        }),
++      )
++      .default([]),
++
++    /** Size limits of the pod's scratch volumes. Unset ones keep the defaults. */
++    volumeSizes: z
++      .object({ workspace: z.string(), home: z.string(), cache: z.string(), tmp: z.string() })
++      .partial()
++      .default({}),
+   })
+   .refine(
+     (cfg) => cfg.inCluster || cfg.kubeconfig,
+@@ -89,7 +122,11 @@ export interface KubernetesLeaseMetadata {
+   secretName: string;
+   phase: "Pending" | "Running" | "Succeeded" | "Failed";
+   /** Which backend provisioned this lease. */
+-  backend: "sandbox-cr" | "job";
++  backend: "sandbox-cr" | "pod" | "job";
++  /** What the pod runs; Paperclip compares it with the environment's `image`. */
++  image: string | null;
++  /** Where the workspace is in the pod. File sync refuses to run without it. */
++  remoteCwd: string;
+   scopedNetworkPolicyName: string | null;
+   scopedNetworkEgress: {
+     allowFqdns: string[];
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/adapter-defaults.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/adapter-defaults.test.ts
+index f7f1b78..97ca0c0 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/adapter-defaults.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/adapter-defaults.test.ts
+@@ -28,7 +28,7 @@ describe("adapter-defaults (built-in)", () => {
+     expect(() => getAdapterDefaults("nonexistent_local")).toThrow(/unknown adapter type/i);
+   });
+ 
+-  it("KNOWN_ADAPTER_TYPES contains all 6 supported adapters", () => {
++  it("KNOWN_ADAPTER_TYPES contains every supported adapter", () => {
+     expect(KNOWN_ADAPTER_TYPES).toEqual(
+       new Set([
+         "claude_local",
+@@ -37,6 +37,7 @@ describe("adapter-defaults (built-in)", () => {
+         "cursor_local",
+         "opencode_local",
+         "pi_local",
++        "paperclip_runner",
+       ]),
+     );
+   });
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
+index 7ad0ca4..f09c5c1 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
+@@ -263,3 +263,61 @@ describe("onEnvironmentDestroyLease", () => {
+     expect(deleteCr).not.toHaveBeenCalled();
+   });
+ });
++
++describe("the pod backend's lease", () => {
++  const IMAGE = `ghcr.io/paperclipai/paperclip:1@sha256:${"b".repeat(64)}`;
++  const config = {
++    inCluster: true, backend: "pod", image: IMAGE, manageTenant: false, companySlug: "agents",
++    nodeSelector: { "ktmb1.net/pool": "agents" },
++  };
++  const acquire = (adapterType: string) => plugin.definition.onEnvironmentAcquireLease!({
++    driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config, runId: "run-1", adapterType,
++  } as never);
++
++  it("makes one pod and its secret, nothing else, and reports the image and the workspace", async () => {
++    // No other API is there: touching the namespace, RBAC or policies would throw.
++    const createNamespacedPod = vi.fn().mockResolvedValue({ metadata: { uid: "uid-1" } });
++    const createNamespacedSecret = vi.fn().mockResolvedValue({});
++    const readNamespacedPod = vi.fn().mockResolvedValue({ status: { phase: "Pending" } });
++    h.clients = { core: { createNamespacedPod, createNamespacedSecret, readNamespacedPod } };
++
++    const lease = await acquire("paperclip_runner");
++
++    expect(lease.metadata).toMatchObject({
++      image: IMAGE, remoteCwd: "/workspace", backend: "pod", namespace: "paperclip-agents",
++      podName: lease.providerLeaseId, nativeFileSyncUnsupported: false,
++    });
++    const pod = createNamespacedPod.mock.calls[0]![0].body;
++    expect(pod.spec.containers[0].image).toBe(IMAGE);
++    expect(pod.spec.nodeSelector).toEqual({ "ktmb1.net/pool": "agents" });
++    expect(createNamespacedSecret.mock.calls[0]![0].body.metadata.ownerReferences[0])
++      .toMatchObject({ apiVersion: "v1", kind: "Pod", uid: "uid-1" });
++  });
++
++  it("keeps the image and the workspace when resumed", async () => {
++    h.clients = {
++      core: {
++        readNamespacedPod: vi.fn().mockResolvedValue({
++          metadata: {}, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] },
++        }),
++      },
++    };
++    const resume = (extra: Record<string, unknown>) => plugin.definition.onEnvironmentResumeLease!({
++      driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config, providerLeaseId: "pc-abc",
++      leaseMetadata: leaseMetadata({ backend: "pod", image: IMAGE, ...extra }),
++    });
++    expect((await resume({ remoteCwd: "/workspace/task" })).metadata)
++      .toMatchObject({ image: IMAGE, remoteCwd: "/workspace/task", podName: "pc-abc" });
++    expect((await resume({})).metadata).toMatchObject({ remoteCwd: "/workspace" });
++  });
++
++  it("deletes the pod on release", async () => {
++    const deleteNamespacedPod = vi.fn().mockResolvedValue({});
++    h.clients = { core: { deleteNamespacedPod } };
++    await plugin.definition.onEnvironmentReleaseLease!({
++      driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config, providerLeaseId: "pc-abc",
++      leaseMetadata: leaseMetadata({ backend: "pod" }),
++    });
++    expect(deleteNamespacedPod).toHaveBeenCalledWith({ namespace: "paperclip-acme", name: "pc-abc" });
++  });
++});
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts
+new file mode 100644
+index 0000000..db2318b
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-backend.test.ts
+@@ -0,0 +1,113 @@
++import { mkdtempSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { describe, expect, it, vi } from "vitest";
++import { mergeFileConfig, readFileConfig, resolveProviderConfig } from "../../src/file-config.js";
++import { buildPodManifest } from "../../src/pod-builder.js";
++import { podOrchestrator } from "../../src/pod-orchestrator.js";
++import { destroyLeaseResources, checkLeaseResumable } from "../../src/lease-lifecycle.js";
++import { kubernetesProviderConfigSchema } from "../../src/types.js";
++import type { KubeClients } from "../../src/kube-client.js";
++
++const IMAGE = `ghcr.io/paperclipai/paperclip:1@sha256:${"a".repeat(64)}`;
++const input = {
++  namespace: "ns", sandboxName: "pc-1", adapterType: "paperclip_runner", image: IMAGE,
++  envSecretName: "pc-1-env", serviceAccountName: "sa", labels: { "paperclip.io/run-id": "r" }, resources: {},
++};
++const notFound = () => Promise.reject(Object.assign(new Error("gone"), { code: 404 }));
++const clients = (core: Record<string, unknown>) => ({ core }) as unknown as KubeClients;
++const opts = { timeoutMs: 40, pollMs: 5 };
++
++describe("pod manifest", () => {
++  it("is a plain, restricted pod with the sandbox's name", () => {
++    const pod = buildPodManifest({
++      ...input,
++      nodeSelector: { "ktmb1.net/pool": "agents" },
++      tolerations: [{ key: "ktmb1.net/pool", operator: "Equal", value: "agents", effect: "NoSchedule" }],
++      volumeSizes: { home: "10Gi" },
++    }) as any;
++    expect(pod).toMatchObject({ apiVersion: "v1", kind: "Pod", metadata: { name: "pc-1", namespace: "ns" } });
++    expect(pod.metadata.labels).toEqual({ "paperclip.io/run-id": "r", "paperclip.io/role": "agent" });
++    expect(pod.spec.nodeSelector).toEqual({ "ktmb1.net/pool": "agents" });
++    expect(pod.spec.tolerations).toHaveLength(1);
++    expect(pod.spec.automountServiceAccountToken).toBe(false);
++    expect(pod.spec.containers[0].securityContext.readOnlyRootFilesystem).toBe(true);
++    expect(pod.spec.volumes.map((v: any) => v.emptyDir.sizeLimit)).toEqual(["8Gi", "10Gi", "1Gi", "2Gi"]);
++  });
++
++  it("leaves placement out when it is not set", () => {
++    const pod = buildPodManifest({ ...input, nodeSelector: {}, tolerations: [] }) as any;
++    expect(pod.spec).not.toHaveProperty("nodeSelector");
++    expect(pod.spec).not.toHaveProperty("tolerations");
++  });
++});
++
++describe("pod orchestrator", () => {
++  it("waits until the pod is Ready", async () => {
++    const readNamespacedPod = vi.fn()
++      .mockResolvedValueOnce({ status: { phase: "Pending" } })
++      .mockResolvedValue({ status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } });
++    await expect(podOrchestrator.waitForCompletion(clients({ readNamespacedPod }), "ns", "p", opts))
++      .resolves.toMatchObject({ phase: "Running" });
++    expect(readNamespacedPod).toHaveBeenCalledTimes(2);
++  });
++
++  it("times out with the error the execute path knows", async () => {
++    const readNamespacedPod = vi.fn().mockResolvedValue({ status: { phase: "Pending" } });
++    await expect(podOrchestrator.waitForCompletion(clients({ readNamespacedPod }), "ns", "p", opts))
++      .rejects.toMatchObject({ name: "SandboxCrTimeoutError" });
++  });
++
++  it.each([
++    [{ metadata: { deletionTimestamp: "now" }, status: { phase: "Running" } }, /Terminating/],
++    [{ status: { phase: "Failed", reason: "Evicted" } }, /Evicted/],
++  ])("fails fast on a pod that is going or gone", async (pod, message) => {
++    await expect(podOrchestrator.waitForCompletion(clients({ readNamespacedPod: async () => pod }), "ns", "p", opts))
++      .rejects.toThrow(message);
++  });
++
++  it("finds no pod after it is deleted", async () => {
++    await expect(podOrchestrator.findPod(clients({ readNamespacedPod: notFound }), "ns", "p")).resolves.toBeNull();
++  });
++});
++
++describe("pod leases", () => {
++  it("does not resume a pod that is gone", async () => {
++    const result = await checkLeaseResumable(clients({ readNamespacedPod: notFound }), {
++      namespace: "ns", name: "p", backend: "pod", readyTimeoutMs: 40, pollMs: 5,
++    });
++    expect(result.resumable).toBe(false);
++  });
++
++  it("destroys the pod and its secret, and accepts that they are gone", async () => {
++    const deleteNamespacedPod = vi.fn(notFound);
++    const deleteNamespacedSecret = vi.fn(notFound);
++    await destroyLeaseResources(clients({ deleteNamespacedPod, deleteNamespacedSecret }), {
++      namespace: "ns", name: "p", backend: "pod", podName: "p", secretName: "p-env",
++    });
++    expect(deleteNamespacedPod).toHaveBeenCalled();
++    expect(deleteNamespacedSecret).toHaveBeenCalledWith({ namespace: "ns", name: "p-env" });
++  });
++});
++
++describe("settings", () => {
++  it("accepts an image only by digest", () => {
++    const parse = (image: string) => kubernetesProviderConfigSchema.safeParse({ inCluster: true, image }).success;
++    expect(parse(IMAGE)).toBe(true);
++    expect(parse("ghcr.io/paperclipai/paperclip:latest")).toBe(false);
++  });
++
++  it("lets the file win over the page, and needs no file", () => {
++    const path = join(mkdtempSync(join(tmpdir(), "pc-")), "config.json");
++    expect(readFileConfig(path)).toEqual({});
++    writeFileSync(path, JSON.stringify({ inCluster: true, backend: "pod", image: IMAGE }));
++    expect(mergeFileConfig({ backend: "job", companySlug: "x" }, path)).toMatchObject({ backend: "pod", companySlug: "x" });
++    expect(resolveProviderConfig({}, path)).toMatchObject({ image: IMAGE, manageTenant: true });
++  });
++
++  it("does not hide a broken file", () => {
++    const path = join(mkdtempSync(join(tmpdir(), "pc-")), "config.json");
++    writeFileSync(path, "[]");
++    expect(() => readFileConfig(path)).toThrow(/JSON object/);
++  });
++});

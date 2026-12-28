@@ -20,6 +20,7 @@ Two kinds of build live here:
 | `nemo-guardrails`       | this repo (`Dockerfile`), PyPI lock | Proxy that masks personal data before an LLM call     |
 | `rutracker-cf-proxy`    | `rofl3228/rutracker-cf-proxy` image | RuTracker proxy for Prowlarr, search query capped     |
 | `agent-sshd`            | OpenSSH source                      | SSH server to mount into Paperclip's agent pods       |
+| `paperclip-kubernetes-plugin` | `paperclipai/paperclip` source, patched | Paperclip's plugin that runs agents as pods     |
 | `aiolists`              | `amasolov/AIOLists` (`deploy`)      | AIOLists Stremio addon, from our fork                 |
 | `stremio-web`           | `Stremio/stremio-web` (release tag) | Stremio web UI                                        |
 
@@ -197,6 +198,21 @@ in it: it takes ed25519 keys and nothing older.
 A new OpenSSH release needs a hand: Renovate opens the PR but cannot fill in the
 checksum, so the build stays red until `OPENSSH_SHA256` is right.
 
+## paperclip-kubernetes-plugin
+
+Paperclip's own Kubernetes plugin, which starts a pod for every agent run, with
+[`plugin.patch`](paperclip-kubernetes-plugin/plugin.patch) on top. As released it
+refuses the runner our agents use and needs a controller with rights in the whole
+cluster; the Dockerfile lists what the patch changes. The server in
+`ktmb1/home-ops` mounts this image and loads the plugin from it.
+
+It belongs to one Paperclip release and moves with the server, by hand: set
+`PAPERCLIP_COMMIT` to the new release's commit and the version in `build.yaml`.
+If the patch no longer applies or a test fails, the build stops. When the patch
+itself changes, raise `ktmb1.N` in it too, or the server keeps the old settings
+page. To change it, apply the patch in a checkout of Paperclip, edit, and save
+`git diff` over the file. Once Paperclip has these changes itself, this image
+goes.
 
 ## chrony
 

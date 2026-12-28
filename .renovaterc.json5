@@ -32,6 +32,12 @@
 
   packageRules: [
     {
+      // Its npm versions are those of the Paperclip release it is built from,
+      // and move with that by hand.
+      matchFileNames: ["paperclip-kubernetes-plugin/package.json"],
+      enabled: false,
+    },
+    {
       // Pin every Docker reference to a digest. Without this, a floating tag
       // is invisible to Renovate: debian:trixie-slim keeps its name across
       // every Debian point release and security rebuild, and the CNPG operand
