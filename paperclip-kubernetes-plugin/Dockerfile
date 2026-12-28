@@ -15,8 +15,11 @@
 #   - a writable folder at /paperclip, the home in the image's user list.
 #     Paperclip puts the OpenCode launcher there; without it every OpenCode
 #     agent fails with "native_provider_artifacts_remote_unavailable"
-#   - an answer to "stop this pod" (it deletes the pod). Without it the pod of a
-#     run that fails early stays for ever ("agent_stop_unconfirmed")
+#   - an answer to "stop this pod": it ends the agent's processes and keeps the
+#     pod, so that Paperclip can still save the files and then deletes the pod.
+#     Paperclip asks when a run fails and whenever a review sends work back.
+#     Without an answer the pod stays for ever ("agent_stop_unconfirmed"); if the
+#     stop deletes the pod, the next run does not start ("source_unavailable")
 #
 # The server mounts this image and finds it through
 # PAPERCLIP_KUBERNETES_PLUGIN_PATH. It holds two bundled files and no programs.
