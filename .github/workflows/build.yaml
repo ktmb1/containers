@@ -162,7 +162,7 @@ jobs:
             # Paperclip's release, and N of the "ktmb1.N" in plugin.patch. By
             # hand, together with PAPERCLIP_COMMIT in the Dockerfile and the
             # server in ktmb1/home-ops.
-            version: "2026.1221.0-1"
+            version: "2026.1221.0-2"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -12,6 +12,11 @@
 #     version the plugin speaks, and which may create and delete pods anywhere.
 #   - manageTenant=false: the namespace and its rules come from git
 #   - settings from /etc/paperclip-kubernetes/config.json, over the page's
+#   - a writable folder at /paperclip, the home in the image's user list.
+#     Paperclip puts the OpenCode launcher there; without it every OpenCode
+#     agent fails with "native_provider_artifacts_remote_unavailable"
+#   - an answer to "stop this pod" (it deletes the pod). Without it the pod of a
+#     run that fails early stays for ever ("agent_stop_unconfirmed")
 #
 # The server mounts this image and finds it through
 # PAPERCLIP_KUBERNETES_PLUGIN_PATH. It holds two bundled files and no programs.
