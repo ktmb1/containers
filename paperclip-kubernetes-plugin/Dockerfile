@@ -20,6 +20,11 @@
 #     Paperclip asks when a run fails and whenever a review sends work back.
 #     Without an answer the pod stays for ever ("agent_stop_unconfirmed"); if the
 #     stop deletes the pod, the next run does not start ("source_unavailable")
+#   - file sync into the one folder in the home where Paperclip puts a session's
+#     launch files back. Without it every woken agent fails once ("Kubernetes
+#     sync target path escapes the workspace remote dir") and then starts again
+#     without the memory of its session. Paperclip's own fault, still there on
+#     its main branch in December 2026.
 #
 # The server mounts this image and finds it through
 # PAPERCLIP_KUBERNETES_PLUGIN_PATH. It holds two bundled files and no programs.

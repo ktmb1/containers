@@ -1,12 +1,12 @@
 diff --git a/packages/plugins/sandbox-providers/kubernetes/package.json b/packages/plugins/sandbox-providers/kubernetes/package.json
-index 649e67a..e68c2ba 100644
+index 649e67a..05ef87d 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/package.json
 +++ b/packages/plugins/sandbox-providers/kubernetes/package.json
 @@ -1,6 +1,6 @@
  {
    "name": "@paperclipai/plugin-kubernetes",
 -  "version": "0.1.0-alpha.1",
-+  "version": "0.1.0-alpha.1.ktmb1.3",
++  "version": "0.1.0-alpha.1.ktmb1.4",
    "description": "Kubernetes sandbox provider plugin for Paperclip environments",
    "license": "MIT",
    "homepage": "https://github.com/paperclipai/paperclip",
@@ -69,6 +69,53 @@ index 0000000..ac3bcd2
 +export function resolveProviderConfig(input: unknown, path?: string): KubernetesProviderConfig {
 +  return kubernetesProviderConfigSchema.parse(mergeFileConfig(input, path));
 +}
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/file-sync.ts b/packages/plugins/sandbox-providers/kubernetes/src/file-sync.ts
+index 317b5ae..6f3d4a8 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/file-sync.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/file-sync.ts
+@@ -138,6 +138,42 @@ export function assertConfinedSandboxPath(remoteDir: string, candidate: string,
+   }
+ }
+ 
++// Where Paperclip puts an agent's launch files (node, opencode) back when a
++// session goes on in a new pod: one new folder per attempt, in the home folder.
++const PROVIDER_ARTIFACT_STAGE =
++  /^\/\.paperclip-runtime\/paperclip-runner\/provider-artifacts\/[a-f0-9]{64}\.[a-f0-9-]{36}\.pending(?=\/)/;
++
++/**
++ * The folder one inbound sync is confined to. That is the workspace, with one
++ * exception: the server restores a session's launch files into the account's
++ * home, which lies outside the workspace here, so every resumed session failed
++ * with "escapes the workspace remote dir" and began again without its memory.
++ * The server makes the folder itself just before, and compares each file with
++ * its checksum before use. The exception counts only if every file of the sync
++ * goes into one and the same such folder and no command is to run after it;
++ * everything else stays confined to the workspace.
++ */
++export function resolveSyncInRoot(
++  remoteDir: string,
++  operations: PluginSyncOperation[],
++  home = "/paperclip",
++): string {
++  const roots = new Set<string>();
++  for (const operation of operations) {
++    if (operation.postUploadCommands?.length) return remoteDir;
++    for (const file of operation.files) {
++      const target = file.targetPath;
++      const match =
++        file.kind === "file" && target.startsWith(`${home}/`) && path.posix.normalize(target) === target
++          ? PROVIDER_ARTIFACT_STAGE.exec(target.slice(home.length))
++          : null;
++      if (!match) return remoteDir;
++      roots.add(home + match[0]);
++    }
++  }
++  return roots.size === 1 ? [...roots][0] : remoteDir;
++}
++
+ /**
+  * True when `relative` (a POSIX path) escapes its anchoring directory once
+  * normalized: an absolute path, `..`, or a `..`-leading traversal all break out.
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
 index 87e18ae..e9cf2df 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
@@ -141,7 +188,7 @@ index 87e18ae..e9cf2df 100644
      await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
    }
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
-index c10ab84..da3cde2 100644
+index c10ab84..d642454 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
 @@ -1,7 +1,7 @@
@@ -149,7 +196,7 @@ index c10ab84..da3cde2 100644
  
  const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
 -const PLUGIN_VERSION = "0.1.0-alpha.1";
-+const PLUGIN_VERSION = "0.1.0-alpha.1.ktmb1.3";
++const PLUGIN_VERSION = "0.1.0-alpha.1.ktmb1.4";
  
  const manifest: PaperclipPluginManifestV1 = {
    id: PLUGIN_ID,
@@ -197,7 +244,7 @@ index c10ab84..da3cde2 100644
      },
    ],
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
-index 8ae47de..fe128fd 100644
+index 8ae47de..abb1447 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
 @@ -11,6 +11,7 @@ import type {
@@ -220,7 +267,8 @@ index 8ae47de..fe128fd 100644
    SandboxCrTimeoutError,
  } from "./sandbox-cr-orchestrator.js";
  import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
- import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
+-import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
++import { performSyncIn, performSyncOut, resolveSyncInRoot, type PodStreamExec } from "./file-sync.js";
  import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
 +import { stopPodKeepingFiles } from "./pod-stop.js";
  import {
@@ -585,6 +633,15 @@ index 8ae47de..fe128fd 100644
            namespace,
            sandboxName: lease.providerLeaseId,
            podName,
+@@ -1008,7 +1047,7 @@ const plugin = definePlugin({
+   async onEnvironmentSyncIn(
+     params: PluginEnvironmentSyncInParams,
+   ): Promise<PluginEnvironmentSyncResult> {
+-    const remoteDir = resolveSyncRemoteDir(params.lease);
++    const remoteDir = resolveSyncInRoot(resolveSyncRemoteDir(params.lease), params.operations);
+     const { exec, timeoutMs } = await resolveSyncPodExec(params);
+     return await performSyncIn({
+       exec,
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/pod-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/pod-builder.ts
 new file mode 100644
 index 0000000..4adf8dc
@@ -950,6 +1007,82 @@ index f7f1b78..97ca0c0 100644
        ]),
      );
    });
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/file-sync.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/file-sync.test.ts
+index 647c6d7..dcc58c9 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/file-sync.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/file-sync.test.ts
+@@ -10,6 +10,7 @@ import {
+   parseTarVerboseListingLine,
+   performSyncIn,
+   performSyncOut,
++  resolveSyncInRoot,
+   splitLinkEntryOnce,
+   type PodStreamExec,
+ } from "../../src/file-sync.js";
+@@ -162,6 +163,63 @@ describe("kubernetes file-sync path confinement", () => {
+   });
+ });
+ 
++describe("restoring a session's launch files into the home folder", () => {
++  const stage = `/.paperclip-runtime/paperclip-runner/provider-artifacts/${"a".repeat(64)}.81055978-6d11-4c7f-9925-f5aea9c0abb2.pending`;
++  const sync = (...targets: string[]) => [
++    { operationId: "op", files: targets.map((targetPath) => ({ sourcePath: "/x", targetPath, kind: "file" as const })) },
++  ];
++
++  it("confines the sync to that one folder", () => {
++    const root = `/paperclip${stage}`;
++    expect(resolveSyncInRoot("/workspace", sync(`${root}/node_modules/node/bin/node`))).toBe(root);
++    expect(resolveSyncInRoot("/workspace", sync(`${root}/a`, `${root}/b/c`))).toBe(root);
++  });
++
++  it("keeps everything else confined to the workspace", () => {
++    const root = `/paperclip${stage}`;
++    const other = root.replace("81055978", "91055978");
++    for (const operations of [
++      sync("/workspace/a"),
++      sync(`${root}/a`, "/workspace/a"),
++      sync(`${root}/a`, `${other}/a`),
++      sync(`${root}/../x`),
++      sync(root),
++      sync(`${root}x/a`),
++      sync(`${root.replace(".pending", "")}/a`),
++      sync("/paperclip/.bashrc"),
++      sync(`/home/node${stage}/a`),
++      sync(`/paperclip/x${stage}/a`),
++      [{ ...sync(`${root}/a`)[0], postUploadCommands: [{ command: "true" }] }],
++      [{ operationId: "op", files: [{ sourcePath: "/x", targetPath: `${root}/a`, kind: "directory" as const }] }],
++      [],
++    ]) {
++      expect(resolveSyncInRoot("/workspace", operations as never)).toBe("/workspace");
++    }
++  });
++
++  it("puts the file there, and still refuses a planted link", async () => {
++    const home = await makeTmp("k8s-home-");
++    const host = await makeTmp("k8s-host-");
++    const outside = await makeTmp("k8s-outside-");
++    const source = path.join(host, "node");
++    await fs.writeFile(source, "binary");
++    const root = home + stage;
++    await fs.mkdir(path.join(root, "bin"), { recursive: true, mode: 0o700 });
++    const run = async (targetPath: string) => {
++      const operations = [{ operationId: "op", files: [{ sourcePath: source, targetPath, kind: "file" as const, mode: 0o500 }] }];
++      const remoteDir = resolveSyncInRoot("/workspace", operations, home);
++      return await performSyncIn({ exec: makeRealExec().exec, remoteDir, timeoutMs: 30_000, operations });
++    };
++    await run(path.join(root, "bin/node"));
++    expect(await fs.readFile(path.join(root, "bin/node"), "utf-8")).toBe("binary");
++    expect((await fs.stat(path.join(root, "bin/node"))).mode & 0o777).toBe(0o500);
++    expect(await fs.readdir(root)).toEqual(["bin"]);
++    await fs.symlink(outside, path.join(root, "planted"));
++    await expect(run(path.join(root, "planted/node"))).rejects.toThrow(/ESCAPE/);
++    expect(await fs.readdir(outside)).toEqual([]);
++  });
++});
++
+ describe("kubernetes onEnvironmentSyncIn (native single-exec transfer)", () => {
+   it("transfers all file mappings of an operation in a SINGLE exec, staging to a temp then mv -f, applying secret mode 0600 with no widened window", async () => {
+     const remoteDir = await makeTmp("k8s-sandbox-");
 diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
 index 7ad0ca4..f09c5c1 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
