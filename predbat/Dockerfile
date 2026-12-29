@@ -54,7 +54,7 @@ RUN pip install --no-cache-dir \
     "Jinja2==3.1.6" \
     "ruamel.yaml==0.19.1" \
     "pyjwt==2.15.1" \
-    "numpy==2.5.5" \
+    "numpy==2.6.0" \
     "prometheus-client==0.27.0" \
     "protobuf==7.37.1"
 
