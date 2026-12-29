@@ -29,8 +29,8 @@
 # The server mounts this image and finds it through
 # PAPERCLIP_KUBERNETES_PLUGIN_PATH. It holds two bundled files and no programs.
 #
-# MOVES TOGETHER WITH PAPERCLIP, by hand: PAPERCLIP_COMMIT is the commit of the
-# release the server runs. If the patch no longer applies, the build fails.
+# MOVES TOGETHER WITH PAPERCLIP: PAPERCLIP_COMMIT is the commit of a release.
+# Renovate proposes the next one. If the patch no longer applies, the build fails.
 # After changing the patch, raise "ktmb1.N" in it (package.json and manifest.ts):
 # the server takes over a changed manifest only when its version differs.
 # Debian, like the pods: the tests run the shell scripts the plugin sends there.
