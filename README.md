@@ -206,9 +206,11 @@ refuses the runner our agents use and needs a controller with rights in the whol
 cluster; the Dockerfile lists what the patch changes. The server in
 `ktmb1/home-ops` mounts this image and loads the plugin from it.
 
-It belongs to one Paperclip release and moves with the server, by hand: set
-`PAPERCLIP_COMMIT` to the new release's commit and the version in `build.yaml`.
-If the patch no longer applies or a test fails, the build stops. When the patch
+It belongs to one Paperclip release. Renovate proposes each new one three days
+after it appeared (`PAPERCLIP_COMMIT` and the version in `build.yaml`). If the
+patch no longer applies or a test fails, the build stops and the patch needs
+work; if all is well it merges itself, and `ktmb1/home-ops` can move to it
+together with the server. When the patch
 itself changes, raise `ktmb1.N` in it too, or the server keeps the old settings
 page. To change it, apply the patch in a checkout of Paperclip, edit, and save
 `git diff` over the file. Once Paperclip has these changes itself, this image

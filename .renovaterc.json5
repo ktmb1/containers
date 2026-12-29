@@ -32,10 +32,29 @@
 
   packageRules: [
     {
-      // Its npm versions are those of the Paperclip release it is built from,
-      // and move with that by hand.
+      // Its npm versions are those of the Paperclip release it was first built
+      // from. They only test and bundle the plugin, so they are moved by hand
+      // when a new release no longer builds with them.
       matchFileNames: ["paperclip-kubernetes-plugin/package.json"],
       enabled: false,
+    },
+    {
+      // A new Paperclip release: the build applies plugin.patch to it and runs
+      // the plugin's tests, on the PR. Green merges itself, because publishing
+      // changes nothing yet: the image runs only once ktmb1/home-ops moves to
+      // it, and that pull request a person merges. Red means that the patch
+      // needs work (README, "paperclip-kubernetes-plugin").
+      //
+      // Three days, because releases are now and then followed by a corrected
+      // one. Every update type, because the version is a date and each January
+      // counts as a major.
+      matchDatasources: ["github-tags"],
+      matchPackageNames: ["paperclipai/paperclip"],
+      groupName: "Paperclip release for the Kubernetes plugin",
+      versioning: "regex:^v?(?<major>\\d{4})\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
+      separateMajorMinor: false,
+      minimumReleaseAge: "3 days",
+      automerge: true,
     },
     {
       // Pin every Docker reference to a digest. Without this, a floating tag
@@ -319,6 +338,27 @@
       matchStrings: ["name: nemo-guardrails(?:.|\\n)*?version:\\s*\"(?<currentValue>[^\"]+)\""],
       depNameTemplate: "nemoguardrails",
       datasourceTemplate: "pypi",
+    },
+    {
+      customType: "regex",
+      description: "Paperclip release in the build matrix, without our own counter",
+      managerFilePatterns: ["/^\\.github/workflows/build\\.yaml$/"],
+      // "2026.1221.0-4" is the release and N of "ktmb1.N" in plugin.patch. N is
+      // ours and stays.
+      matchStrings: ["name: paperclip-kubernetes-plugin(?:.|\\n)*?version:\\s*\"(?<currentValue>[\\d.]+)-\\d+\""],
+      depNameTemplate: "paperclipai/paperclip",
+      datasourceTemplate: "github-tags",
+      extractVersionTemplate: "^v(?<version>.+)$",
+    },
+    {
+      customType: "regex",
+      description: "Paperclip release and its commit in the plugin's Dockerfile",
+      managerFilePatterns: ["/^paperclip-kubernetes-plugin/Dockerfile$/"],
+      matchStrings: ["# Release (?<currentValue>[\\d.]+)\\nARG PAPERCLIP_COMMIT=(?<currentDigest>[a-f0-9]{40})"],
+      autoReplaceStringTemplate: "# Release {{newValue}}\nARG PAPERCLIP_COMMIT={{newDigest}}",
+      depNameTemplate: "paperclipai/paperclip",
+      datasourceTemplate: "github-tags",
+      extractVersionTemplate: "^v(?<version>.+)$",
     },
     // Deliberately NO custom manager for timescaledb-extension/Dockerfile's
     // `ARG PG_OPERAND_IMAGE=...`. The built-in dockerfile manager already

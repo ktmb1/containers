@@ -159,9 +159,9 @@ jobs:
 
           - name: paperclip-kubernetes-plugin
             context: paperclip-kubernetes-plugin
-            # Paperclip's release, and N of the "ktmb1.N" in plugin.patch. By
-            # hand, together with PAPERCLIP_COMMIT in the Dockerfile and the
-            # server in ktmb1/home-ops.
+            # Paperclip's release, and N of the "ktmb1.N" in plugin.patch.
+            # Renovate moves the release here and in the Dockerfile; N is by
+            # hand, when the patch changes. verify.sh compares both.
             version: "2026.1221.0-4"
     steps:
       - name: Checkout
@@ -502,7 +502,7 @@ jobs:
       # a plain Node and lets the worker answer Paperclip's first request.
       - name: Verify paperclip-kubernetes-plugin starts
         if: ${{ matrix.name == 'paperclip-kubernetes-plugin' && steps.changed.outputs.build == 'true' }}
-        run: ./paperclip-kubernetes-plugin/verify.sh ${{ matrix.name }}:ci
+        run: ./paperclip-kubernetes-plugin/verify.sh ${{ matrix.name }}:ci ${{ matrix.version }}
 
       # The tag suffix differs by image: the extension is keyed to a Postgres
       # major (the .so is only loadable in that one), while chrony is keyed to

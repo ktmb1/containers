@@ -5,10 +5,20 @@
 #
 # Not covered: Paperclip itself. Its image is 8 GB.
 #
-# Usage: verify.sh <image>
+# Usage: verify.sh <image> <version>, the version being the published tag
 set -euo pipefail
 
 image="${1:?image}"
+version="${2:?version}"
+
+# The tag has to say what is inside: the release in the Dockerfile, and our N.
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+release="$(sed -n 's/^# Release //p' "${here}/Dockerfile")"
+ours="$(sed -n 's/^+const PLUGIN_VERSION = ".*ktmb1\.\([0-9]*\)";$/\1/p' "${here}/plugin.patch")"
+if [[ "${version}" != "${release}-${ours}" ]]; then
+    echo "ERROR: the tag is ${version}, but the Dockerfile and plugin.patch say ${release}-${ours}" >&2
+    exit 1
+fi
 name="pc-plugin-verify-$$"
 work="$(mktemp -d)"
 trap 'docker rm -f "${name}" >/dev/null 2>&1 || true; rm -rf "${work:?}"' EXIT
